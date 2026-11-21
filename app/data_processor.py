@@ -1279,6 +1279,253 @@ def processar_decisoes(caminho_andamentos: str, caminho_processos: str, caminho_
 
 
 # ---------------------------------------------------------------------------
+# Processos ENCERRADOS no ano. No cadastro do Projuris (planilha "Processos")
+# os campos "Data encerramento" e "Data arquivamento" quase nunca são
+# preenchidos, e a situação continua "Ativo" mesmo depois de o tribunal
+# arquivar o processo — por isso a fonte aqui é a planilha "Andamentos": conta
+# como encerrado o processo cujo andamento mais recente de arquivamento
+# definitivo / baixa definitiva caiu no ano, desde que não tenha sido
+# desarquivado depois disso.
+# ---------------------------------------------------------------------------
+
+PADRAO_ENCERRAMENTO_ANDAMENTO = re.compile(
+    r"arquivad[oa]s?\s+(?:os\s+autos\s+)?definitivamente|arquivamento\s+definitivo|baixa\s+definitiva",
+    re.IGNORECASE,
+)
+PADRAO_DESARQUIVAMENTO_ANDAMENTO = re.compile(r"desarquiv", re.IGNORECASE)
+
+
+def processar_encerrados(caminho_andamentos: str, caminho_processos: str, data_referencia: datetime | None = None) -> dict:
+    """
+    Processos encerrados (arquivamento definitivo ou baixa definitiva no
+    tribunal) no ano atual — ou no ano de `data_referencia`. Um item por
+    processo, com o mês do encerramento, cruzado com a planilha "Processos"
+    para mostrar cliente e área.
+    """
+    ano = (data_referencia or datetime.now()).year
+
+    linha_and = _localizar_linha_cabecalho_andamentos(caminho_andamentos)
+    df = _ler_excel(caminho_andamentos, sheet_name="Andamentos", header=linha_and, engine="calamine")
+    df = df[df["Identificador"].notna()].copy()
+    df["Data_dt"] = pd.to_datetime(df["Data"], format="%d/%m/%Y", errors="coerce")
+    df = df[df["Data_dt"].notna()]
+
+    descricao_str = df["Descrição"].astype(str)
+    # Mesmo cuidado de processar_sentencas: ignora o boletim cru da intimação
+    # (texto longo, que pode só CITAR um arquivamento de outro processo).
+    curta = ~(descricao_str.str.contains("Processo:", na=False) | (descricao_str.str.len() > TAMANHO_MAX_DESCRICAO_ANDAMENTO_LIMPA))
+    mask_desarquivamento = descricao_str.str.contains(PADRAO_DESARQUIVAMENTO_ANDAMENTO, na=False)
+    mask_encerramento = descricao_str.str.contains(PADRAO_ENCERRAMENTO_ANDAMENTO, na=False) & ~mask_desarquivamento
+
+    encerramentos = df[curta & mask_encerramento].sort_values("Data_dt").drop_duplicates(subset=["Identificador"], keep="last")
+    ultimo_desarquivamento = df[curta & mask_desarquivamento].groupby("Identificador")["Data_dt"].max()
+
+    vazio = {"ano": ano, "total": 0, "por_mes": [0] * 12, "lista": []}
+    if encerramentos.empty:
+        return vazio
+
+    try:
+        linha_proc = _localizar_linha_cabecalho_processos(caminho_processos)
+        df_proc = _ler_excel(caminho_processos, sheet_name="Processos", header=linha_proc)
+        df_proc = df_proc[df_proc["Identificador"].notna()].drop_duplicates(subset=["Identificador"], keep="last").set_index("Identificador")
+    except FileNotFoundError:
+        df_proc = pd.DataFrame()
+
+    por_mes = [0] * 12
+    lista = []
+    for _, row in encerramentos.iterrows():
+        data_enc = row["Data_dt"]
+        if data_enc.year != ano:
+            continue
+        identificador = row["Identificador"]
+        desarquivado_em = ultimo_desarquivamento.get(identificador)
+        if desarquivado_em is not None and pd.notna(desarquivado_em) and desarquivado_em > data_enc:
+            continue  # voltou a tramitar depois do arquivamento
+
+        proc = df_proc.loc[identificador] if (not df_proc.empty and identificador in df_proc.index) else None
+        por_mes[data_enc.month - 1] += 1
+        lista.append({
+            "identificador": _texto_seguro(identificador),
+            "numero_cnj": _texto_seguro(row.get("Numeração Padrão CNJ")) or (_texto_seguro(proc["Número CNJ"]) if proc is not None else ""),
+            "data": data_enc.strftime("%d/%m/%Y"),
+            "evento": _normalizar_descricao_andamento(str(row["Descrição"])),
+            "cliente": _texto_seguro(proc["Cliente"], tamanho_max=160) if proc is not None else _texto_seguro(row.get("Envolvidos"), tamanho_max=160),
+            "area": _texto_seguro(proc["Área"]) if proc is not None else "",
+            "situacao_cadastro": _texto_seguro(proc["Situação"]) if proc is not None else "",
+        })
+
+    lista.sort(key=lambda i: datetime.strptime(i["data"], "%d/%m/%Y"), reverse=True)
+    return {"ano": ano, "total": len(lista), "por_mes": por_mes, "lista": lista}
+
+
+# ---------------------------------------------------------------------------
+# Tarefas REMARCADAS. A planilha de Tarefas do Projuris só traz a data
+# prevista/fatal ATUAL de cada tarefa — não guarda o histórico de alterações.
+# Mas toda vez que uma planilha nova chega pela tela de Atualização, a
+# anterior fica guardada como "tarefas.bak-<data>.xlsx". Comparando cada
+# planilha com a seguinte dá pra ver quais tarefas tiveram a data prevista ou
+# a data fatal alterada entre um envio e outro. O resultado é acumulado em
+# data/remarcacoes_tarefas.json (incremental: cada par de planilhas só é
+# comparado uma vez), então o histórico cresce sozinho a cada atualização.
+#
+# Limites: só enxerga mudanças entre dois envios (se a data mudar duas vezes
+# entre eles, conta uma), e não enxerga tarefas criadas e remarcadas no
+# intervalo entre dois envios. Quanto mais frequente a atualização, mais
+# preciso.
+# ---------------------------------------------------------------------------
+
+ARQUIVO_HISTORICO_REMARCACOES = "remarcacoes_tarefas.json"
+SITUACOES_TAREFA_ENCERRADA = {"Concluída com sucesso", "Concluída sem sucesso", "Cancelado"}
+
+
+def _snapshots_tarefas(caminho_tarefas: str) -> list[Path]:
+    """Planilhas de tarefas em ordem cronológica: os backups (o nome traz AAAAMMDD-HHMMSS) e a atual por último."""
+    atual = Path(caminho_tarefas)
+    backups = sorted(atual.parent.glob(atual.stem + ".bak-*" + atual.suffix))
+    return backups + ([atual] if atual.exists() else [])
+
+
+def _assinatura_arquivo(caminho: Path) -> str:
+    # Tamanho + data de modificação: continua igual quando a planilha atual é
+    # renomeada para .bak (shutil.move preserva a data), então o par já
+    # comparado não é comparado de novo.
+    info = caminho.stat()
+    return f"{info.st_size}-{int(info.st_mtime)}"
+
+
+def _data_geracao_planilha_tarefas(caminho: Path) -> datetime:
+    """'Gerado em' da aba Filtros (quando existe); senão, a data do arquivo."""
+    try:
+        filtros = _ler_excel(str(caminho), sheet_name="Filtros", header=None)
+        valores = [v for v in filtros.to_numpy().ravel().tolist() if not (isinstance(v, float) and pd.isna(v))]
+        for i, valor in enumerate(valores):
+            if isinstance(valor, str) and valor.strip().lower().startswith("gerado em"):
+                for candidato in valores[i + 1:i + 3]:
+                    data = pd.to_datetime(candidato, errors="coerce", dayfirst=not isinstance(candidato, (datetime, pd.Timestamp)))
+                    if pd.notna(data):
+                        return data.to_pydatetime()
+    except Exception:
+        pass
+    return datetime.fromtimestamp(caminho.stat().st_mtime)
+
+
+def _ler_snapshot_tarefas(caminho: Path) -> pd.DataFrame:
+    linha = _localizar_linha_cabecalho_tarefas(str(caminho))
+    colunas = ["Identificador da tarefa", "Tipo de tarefa", "Título", "Responsáveis da tarefa",
+               "Número do processo", "Situação", "Data prevista", "Data fatal"]
+    df = _ler_excel(str(caminho), sheet_name="Tarefas", header=linha)
+    df = df[[c for c in colunas if c in df.columns]]
+    df = df[df["Identificador da tarefa"].notna()].drop_duplicates(subset=["Identificador da tarefa"], keep="last")
+    for coluna in ["Data prevista", "Data fatal"]:
+        df[coluna] = pd.to_datetime(df[coluna], format="%d/%m/%Y", errors="coerce")
+    return df.set_index("Identificador da tarefa")
+
+
+def _comparar_snapshots_tarefas(antes: pd.DataFrame, depois: pd.DataFrame, detectado_em: datetime) -> list[dict]:
+    comuns = antes.index.intersection(depois.index)
+    a = antes.loc[comuns]
+    b = depois.loc[comuns]
+    datas_validas = a["Data prevista"].notna() & b["Data prevista"].notna() & a["Data fatal"].notna() & b["Data fatal"].notna()
+    mudou = (a["Data prevista"] != b["Data prevista"]) | (a["Data fatal"] != b["Data fatal"])
+    # Tarefa que já estava concluída/cancelada no envio anterior: mexer na
+    # data depois disso é ajuste de cadastro, não remarcação de prazo.
+    em_aberto = ~a["Situação"].astype(str).str.strip().isin(SITUACOES_TAREFA_ENCERRADA)
+    ids = comuns[(datas_validas & mudou & em_aberto).to_numpy()]
+
+    eventos = []
+    for identificador in ids:
+        ra, rb = a.loc[identificador], b.loc[identificador]
+        fatal_mudou = ra["Data fatal"] != rb["Data fatal"]
+        dias = (rb["Data fatal"] - ra["Data fatal"]).days if fatal_mudou else (rb["Data prevista"] - ra["Data prevista"]).days
+        fmt = lambda d: d.strftime("%d/%m/%Y")
+        eventos.append({
+            "chave": "|".join([str(identificador), fmt(ra["Data prevista"]), fmt(ra["Data fatal"]), fmt(rb["Data prevista"]), fmt(rb["Data fatal"])]),
+            "identificador": _texto_seguro(identificador),
+            "tipo": _texto_seguro(rb.get("Tipo de tarefa")),
+            "titulo": _texto_seguro(rb.get("Título"), tamanho_max=70),
+            "responsavel": _texto_seguro(rb.get("Responsáveis da tarefa")) or "Não atribuído",
+            "processo": _texto_seguro(rb.get("Número do processo")),
+            "situacao": _texto_seguro(rb.get("Situação")),
+            "prevista_antes": fmt(ra["Data prevista"]),
+            "prevista_depois": fmt(rb["Data prevista"]),
+            "fatal_antes": fmt(ra["Data fatal"]),
+            "fatal_depois": fmt(rb["Data fatal"]),
+            "fatal_mudou": bool(fatal_mudou),
+            "dias": int(dias),
+            "detectado_em": detectado_em.strftime("%d/%m/%Y"),
+            "ano": detectado_em.year,
+        })
+    return eventos
+
+
+def processar_remarcacoes(caminho_tarefas: str) -> dict:
+    """
+    Atualiza (de forma incremental) e devolve o histórico de tarefas
+    remarcadas — ver o comentário grande acima.
+    """
+    import json
+
+    snapshots = _snapshots_tarefas(caminho_tarefas)
+    if not snapshots:
+        raise FileNotFoundError(caminho_tarefas)
+
+    arquivo_historico = Path(caminho_tarefas).parent / ARQUIVO_HISTORICO_REMARCACOES
+    historico = {"pares_comparados": [], "datas_planilhas": {}, "eventos": []}
+    if arquivo_historico.exists():
+        try:
+            historico.update(json.loads(arquivo_historico.read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            pass  # arquivo corrompido: recomeça do zero a partir dos backups
+
+    pares_feitos = set(historico["pares_comparados"])
+    chaves = {ev["chave"] for ev in historico["eventos"]}
+    alterou = False
+    anterior_df, anterior_caminho = None, None
+
+    for antes, depois in zip(snapshots, snapshots[1:]):
+        assinatura_antes, assinatura_depois = _assinatura_arquivo(antes), _assinatura_arquivo(depois)
+        par = assinatura_antes + "|" + assinatura_depois
+        if par in pares_feitos:
+            continue
+        df_antes = anterior_df if anterior_caminho == antes else _ler_snapshot_tarefas(antes)
+        df_depois = _ler_snapshot_tarefas(depois)
+        data_depois = _data_geracao_planilha_tarefas(depois)
+        historico["datas_planilhas"][assinatura_depois] = data_depois.strftime("%d/%m/%Y")
+        if assinatura_antes not in historico["datas_planilhas"]:
+            historico["datas_planilhas"][assinatura_antes] = _data_geracao_planilha_tarefas(antes).strftime("%d/%m/%Y")
+        for evento in _comparar_snapshots_tarefas(df_antes, df_depois, data_depois):
+            if evento["chave"] not in chaves:
+                chaves.add(evento["chave"])
+                historico["eventos"].append(evento)
+        historico["pares_comparados"].append(par)
+        pares_feitos.add(par)
+        anterior_df, anterior_caminho = df_depois, depois
+        alterou = True
+
+    if alterou:
+        temporario = arquivo_historico.with_suffix(".tmp")
+        temporario.write_text(json.dumps(historico, ensure_ascii=False), encoding="utf-8")
+        temporario.replace(arquivo_historico)
+
+    eventos = sorted(
+        historico["eventos"],
+        key=lambda e: (datetime.strptime(e["detectado_em"], "%d/%m/%Y"), e["identificador"]),
+        reverse=True,
+    )
+    datas = sorted(
+        {datetime.strptime(d, "%d/%m/%Y") for d in historico["datas_planilhas"].values()}
+    )
+    return {
+        "eventos": [{k: v for k, v in e.items() if k != "chave"} for e in eventos],
+        "total_eventos": len(eventos),
+        "tarefas_remarcadas": len({e["identificador"] for e in eventos}),
+        "planilhas_comparadas": len(snapshots),
+        "acompanhamento_desde": datas[0].strftime("%d/%m/%Y") if datas else None,
+        "ultima_comparacao": datas[-1].strftime("%d/%m/%Y") if datas else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Visão "Clientes" — não existe uma planilha de cadastro de clientes própria
 # no Projuris exportado, então esta função AGREGA, por cliente, o que já está
 # espalhado nas 3 planilhas oficiais (Processos, Processos Parados e

@@ -48,6 +48,7 @@ from app.rate_limit import verificar_bloqueio, registrar_falha, registrar_sucess
 from app.data_processor import (
     processar_tarefas, processar_processos_parados, processar_tarefas_periodo, processar_processos,
     processar_clientes, processar_tarefas_por_cliente_periodo, processar_sentencas, processar_decisoes,
+    processar_encerrados, processar_remarcacoes,
     validar_planilha_atualizacao, CONFIG_PLANILHAS_ATUALIZACAO,
 )
 from app.cache import atualizar_cache, obter_cache, obter_ultima_sincronizacao
@@ -148,6 +149,36 @@ def _sincronizar_dados_locais():
 
     _reprocessar_clientes()
     _reprocessar_sentencas()
+    _reprocessar_encerrados()
+    _reprocessar_remarcacoes()
+
+
+def _reprocessar_encerrados() -> None:
+    """Processos encerrados no ano (arquivamento/baixa definitiva nos Andamentos) — ver processar_encerrados."""
+    try:
+        atualizar_cache("encerrados", processar_encerrados(
+            settings.CAMINHO_PLANILHA_ANDAMENTOS,
+            settings.CAMINHO_PLANILHA_PROCESSOS,
+            data_referencia=_data_referencia_configurada(),
+        ))
+        logger.info("Processos encerrados no ano processados com sucesso.")
+    except FileNotFoundError:
+        logger.warning("Não foi possível calcular processos encerrados — planilha de Andamentos ainda não foi carregada.")
+
+
+def _reprocessar_remarcacoes() -> None:
+    """
+    Histórico de tarefas remarcadas, comparando cada planilha de Tarefas com a
+    anterior (backups .bak) — ver processar_remarcacoes. É incremental: depois
+    da primeira vez, só compara quando chega uma planilha nova, então pode
+    rodar na sincronização de 10 em 10 minutos sem custo.
+    """
+    try:
+        atualizar_cache("remarcacoes", processar_remarcacoes(settings.CAMINHO_PLANILHA_TAREFAS))
+    except FileNotFoundError:
+        logger.warning("Planilha de tarefas não encontrada — histórico de remarcações aguardando arquivo.")
+    except Exception:
+        logger.exception("Falha ao calcular tarefas remarcadas — mantendo o último resultado em cache.")
 
 
 def _reprocessar_clientes() -> None:
@@ -243,6 +274,10 @@ def _reprocessar_e_atualizar_cache(tipo: str) -> None:
     # reprocessa também (mesmo raciocínio de _reprocessar_clientes acima).
     if tipo in ("andamentos", "processos", "decisoes"):
         _reprocessar_sentencas()
+    if tipo in ("andamentos", "processos"):
+        _reprocessar_encerrados()
+    if tipo == "tarefas":
+        _reprocessar_remarcacoes()
 
 
 @app.get("/health", tags=["Infraestrutura"])
@@ -590,6 +625,31 @@ def obter_dados_sentencas(usuario: Usuario = Depends(obter_usuario_autenticado))
     cruzando com o polo do cliente na planilha "Processos". Requer login.
     """
     dados = obter_cache("sentencas")
+    if dados is None:
+        raise HTTPException(status_code=503, detail="Dados ainda não sincronizados. Tente novamente em instantes.")
+    return dados
+
+
+@app.get("/api/processos-encerrados", tags=["Dados"])
+def obter_processos_encerrados(usuario: Usuario = Depends(obter_usuario_autenticado)):
+    """
+    Processos encerrados no ano — arquivamento definitivo ou baixa definitiva
+    registrados na planilha "Andamentos" (o cadastro do Projuris quase nunca
+    tem a data de encerramento preenchida). Requer login.
+    """
+    dados = obter_cache("encerrados")
+    if dados is None:
+        raise HTTPException(status_code=503, detail="Dados ainda não sincronizados. Tente novamente em instantes.")
+    return dados
+
+
+@app.get("/api/tarefas-remarcadas", tags=["Dados"])
+def obter_tarefas_remarcadas(usuario: Usuario = Depends(obter_usuario_autenticado)):
+    """
+    Tarefas que tiveram a data prevista ou a data fatal alterada entre um envio
+    da planilha de Tarefas e o seguinte (ver processar_remarcacoes). Requer login.
+    """
+    dados = obter_cache("remarcacoes")
     if dados is None:
         raise HTTPException(status_code=503, detail="Dados ainda não sincronizados. Tente novamente em instantes.")
     return dados

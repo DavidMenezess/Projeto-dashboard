@@ -5,6 +5,7 @@
 data/*.db
 data/*.xlsx
 data/*.xls
+data/*.json
 
 # Python
 __pycache__/

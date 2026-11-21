@@ -23,7 +23,7 @@
 </script>
 <script>
 // Variáveis globais com os dados vindos da API (preenchidas após o login)
-let DATA, STALLED, TASKTYPE, TASKLIST, INDICADORES, PROCESSOS, CLIENTES, SENTENCAS;
+let DATA, STALLED, TASKTYPE, TASKLIST, INDICADORES, PROCESSOS, CLIENTES, SENTENCAS, ENCERRADOS, REMARCACOES;
 let clientesOuvintesLigados = false;
 let categoriaTipoChartAtiva = 'processual';
 
@@ -125,13 +125,24 @@ function makePaginatedTable(tbodyId, rowRenderFn, pageSize){
   };
 }
 
-Chart.defaults.color = '#9c9dab';
+Chart.defaults.color = '#a8a29e'; // tema novo (antes: '#9c9dab')
 Chart.defaults.font.family = "'Segoe UI', Arial, sans-serif";
 Chart.defaults.font.size = 11.5;
 
+// Tema novo (preto e amarelo) — cores anteriores: green:'#7fa876', amber:'#d9a441', red:'#c97b5f', accent:'#d4af37',
+// purple:'#9b8aa6', teal:'#6f93a6', gray:'#7d7f8c', pink:'#c98b8b'
+// Regras de cor dos gráficos (tema preto e amarelo):
+//  • Status (verde/laranja/vermelho/amarelo) SÓ onde o dado é status de tarefa.
+//  • Gráfico de uma série só (rankings) → sempre o mesmo dourado (serie).
+//  • Categorias sem significado de status (polo, categoria…) → dourado + neutros
+//    em tons diferentes de claridade; a mesma categoria tem a mesma cor em todo o painel.
+//  • "Contexto" (total, ano anterior) → neutro translúcido, para não competir.
 const COLORS = {
-  green:'#7fa876', amber:'#d9a441', red:'#c97b5f', accent:'#d4af37',
-  purple:'#9b8aa6', teal:'#6f93a6', gray:'#7d7f8c', pink:'#c98b8b'
+  green:'#4ade80', amber:'#fb923c', red:'#dc2626', accent:'#facc15',
+  purple:'#a8a29e', teal:'#a8a29e', gray:'#6b6560', pink:'#fb7185',
+  serie:'#eab308', neutro:'#a8a29e', neutroEscuro:'#6b6560', bronze:'#c2410c',
+  contexto:'rgba(168,162,158,.18)', contextoForte:'rgba(168,162,158,.45)',
+  grade:'rgba(255,255,255,.06)', recorte:'#121211'
 };
 
 // Ajusta a altura do wrapper conforme a quantidade de itens, para nenhuma barra ficar cortada
@@ -162,7 +173,8 @@ function setBarHeightScroll(canvasId, count, perItem, minH, maxVisivel){
 
 // Paleta cíclica usada quando uma lista de progresso não tem cor semântica própria
 // (ex: "Situação dos processos", onde cada valor possível não tem um significado fixo).
-const PALETA_CICLICA = ['accent','green','teal','purple','amber','pink','red','gray'];
+// Tema novo: sem significado de status → todas as barras no mesmo dourado (o rótulo já identifica).
+const PALETA_CICLICA = ['serie'];
 
 /**
  * Renderiza uma "lista de progresso" (nome + barra + valor) em vez de um donut/pizza.
@@ -264,6 +276,43 @@ function mesesComDados(mensal) {
   return mensal.slice(inicio, fim + 1);
 }
 
+const NOMES_MESES_CURTOS = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+
+/**
+ * Quantos meses mostrar num gráfico "mês a mês" (sempre a partir de janeiro):
+ * no ano corrente, até o mês atual — os meses que ainda não chegaram não
+ * aparecem zerados; em anos anteriores, os 12. Se houver dado num mês mais
+ * adiante (planilha de teste, por exemplo), vai até ele.
+ */
+function qtdMesesVisiveis(ano, contagens) {
+  const hoje = new Date();
+  let n = ano === hoje.getFullYear() ? hoje.getMonth() + 1 : (ano > hoje.getFullYear() ? 1 : 12);
+  contagens.forEach((v, i) => { if (v > 0) n = Math.max(n, i + 1); });
+  return Math.min(Math.max(n, 1), 12);
+}
+
+/** Gráfico de barras verticais mês a mês (uma série, dourado), usado em Indicadores e Novidades. */
+function graficoMesAMes(canvasId, ano, contagens, rotuloSerie) {
+  const n = qtdMesesVisiveis(ano, contagens);
+  criarGrafico(canvasId, {
+    type: 'bar',
+    data: { labels: NOMES_MESES_CURTOS.slice(0, n), datasets: [{ label: rotuloSerie, data: contagens.slice(0, n), backgroundColor: COLORS.serie, borderRadius: 5, maxBarThickness: 46 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: { x: { grid: { display: false } }, y: { grid: { color: COLORS.grade }, beginAtZero: true, ticks: { precision: 0 } } },
+    },
+  });
+}
+
+/** Mês (0-11) de uma data "dd/mm/aaaa" que caia no ano informado; null se for outro ano ou vazia. */
+function mesDaDataNoAno(dataBr, ano) {
+  const partes = String(dataBr || '').split('/');
+  if (partes.length !== 3 || parseInt(partes[2], 10) !== ano) return null;
+  const mes = parseInt(partes[1], 10) - 1;
+  return mes >= 0 && mes <= 11 ? mes : null;
+}
+
 /** Aplica o ano escolhido: recalcula DATA/TASKTYPE/INDICADORES a partir dos dados já carregados. */
 function aplicarAnoSelecionado(ano) {
   anoSelecionado = ano;
@@ -285,6 +334,7 @@ function popularSeletorAno() {
   sel.onchange = () => {
     aplicarAnoSelecionado(parseInt(sel.value, 10));
     renderizarProducao();
+    renderizarRemarcacoes();
     renderizarTiposTarefa();
     renderizarIndicadores();
     renderizarApresentacao();
@@ -361,14 +411,14 @@ function renderizarComparativo() {
     data: {
       labels,
       datasets: [
-        { label: 'Total ' + anoA, data: mensalA.map(m => m.total), backgroundColor: 'rgba(111,147,166,.65)', borderRadius: 5 },
+        { label: 'Total ' + anoA, data: mensalA.map(m => m.total), backgroundColor: COLORS.contextoForte, borderRadius: 5 },
         { label: 'Total ' + anoB, data: mensalB.map(m => m.total), backgroundColor: COLORS.accent, borderRadius: 5 },
       ],
     },
     options: {
       responsive: true,
       plugins: { legend: { position: 'bottom' } },
-      scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { color: '#2b2c39' }, beginAtZero: true } },
+      scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { color: COLORS.grade }, beginAtZero: true } },
     },
   });
 
@@ -893,6 +943,235 @@ function renderizarComparativo() {
   }
   .logout-btn:hover{color:var(--text); border-color:var(--accent);}
 </style>
+<!-- ===================================================================
+     TEMA NOVO (vidro, preto e amarelo) — só aparência (cores, fundo,
+     vidro, ícones e menu lateral). Nada de funcionalidade depende deste
+     bloco: para voltar ao visual anterior, restaure
+     frontend/dashboard_design_original.html (cópia do design antigo).
+     =================================================================== -->
+<style id="tema-novo">
+  :root{
+    --bg:#070707;
+    --panel:#121211;
+    --panel-2:#1a1918;
+    --border:rgba(255,255,255,.09);
+    --text:#f5f5f4;
+    --muted:#a8a29e;
+    --accent:#facc15;
+    --accent2:#f59e0b;
+    --green:#4ade80;
+    --amber:#fb923c;
+    --red:#f87171;
+    --purple:#fde68a;
+    --teal:#d6d3d1;
+    --gray:#a8a29e;
+    --gold-rgb:250,204,21;
+    --glass:rgba(255,255,255,.035);
+    --border-2:rgba(250,204,21,.28);
+    --text-3:#78716c;
+  }
+  html{background:#070707;}
+  body{
+    font-family:'Inter', system-ui, 'Segoe UI', Arial, sans-serif;
+    background:linear-gradient(135deg,#0c0b08 0%,#080808 45%,#050505 100%) fixed;
+    min-height:100vh;
+  }
+  /* Brilho dourado suave no fundo — decorativo, atrás de tudo */
+  body::before, body::after{content:''; position:fixed; border-radius:50%; pointer-events:none; z-index:-1;}
+  body::before{
+    width:800px; height:800px; top:-260px; left:-140px;
+    background:radial-gradient(circle, rgba(250,204,21,.08) 0%, transparent 70%);
+    animation:temaDrift1 20s ease-in-out infinite alternate;
+  }
+  body::after{
+    width:650px; height:650px; bottom:-160px; right:-140px;
+    background:radial-gradient(circle, rgba(245,158,11,.07) 0%, transparent 70%);
+    animation:temaDrift2 16s ease-in-out infinite alternate;
+  }
+  @keyframes temaDrift1{from{transform:translate(0,0) scale(1);} to{transform:translate(60px,40px) scale(1.1);}}
+  @keyframes temaDrift2{from{transform:translate(0,0);} to{transform:translate(-40px,-60px);}}
+
+  /* Rolagem fina */
+  *{scrollbar-width:thin; scrollbar-color:rgba(250,204,21,.3) transparent;}
+  ::-webkit-scrollbar{width:10px; height:10px;}
+  ::-webkit-scrollbar-track{background:transparent;}
+  ::-webkit-scrollbar-thumb{background:rgba(250,204,21,.25); border-radius:8px; border:2px solid transparent; background-clip:padding-box;}
+  ::-webkit-scrollbar-thumb:hover{background:rgba(250,204,21,.45); background-clip:padding-box;}
+
+  /* Títulos */
+  h1{
+    letter-spacing:-.4px;
+    background:linear-gradient(90deg, #f5f5f4 40%, #facc15);
+    -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent;
+  }
+  .login-box h1{background:none; -webkit-text-fill-color:currentColor; color:var(--muted);}
+  .subtitle{color:var(--text-3);}
+
+  /* Marca */
+  .brand-name{background:linear-gradient(90deg, #fef9c3, #facc15 55%, #f59e0b); -webkit-background-clip:text; background-clip:text;}
+  .brand-sub{color:var(--text-3);}
+  #goldRing stop:first-child, #goldRingLogin stop:first-child{stop-color:#fde047;}
+  #goldRing stop:last-child, #goldRingLogin stop:last-child{stop-color:#b45309;}
+  #goldFill stop:first-child, #goldFillLogin stop:first-child{stop-color:#fef08a;}
+  #goldFill stop:last-child, #goldFillLogin stop:last-child{stop-color:#eab308;}
+  .brand-logo circle:first-child{fill:#0a0a09;}
+
+  /* Cartões de vidro */
+  .card{
+    background:var(--glass);
+    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
+    border:1px solid var(--border); border-radius:16px; box-shadow:none;
+  }
+  .card:hover{border-color:var(--border-2); box-shadow:0 10px 30px -18px rgba(250,204,21,.35); transform:none;}
+  .card h2{font-size:13.5px; font-weight:600; letter-spacing:.1px;}
+
+  /* KPIs com faixa dourada no topo */
+  .kpi{
+    position:relative; overflow:hidden;
+    background:var(--glass);
+    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
+    border:1px solid var(--border); border-radius:16px; padding:18px 20px;
+    transition:border-color .2s ease;
+  }
+  .kpi:hover{border-color:var(--border-2);}
+  .kpi::before{content:''; position:absolute; top:0; left:0; right:0; height:2px; background:linear-gradient(90deg, #facc15, #f59e0b);}
+  .kpi:nth-child(4n+2)::before{background:linear-gradient(90deg, #fde047, #facc15);}
+  .kpi:nth-child(4n+3)::before{background:linear-gradient(90deg, #f59e0b, #ea580c);}
+  .kpi:nth-child(4n+4)::before{background:linear-gradient(90deg, #fef08a, #eab308);}
+  .kpi .label{font-size:10.5px; color:var(--text-3); text-transform:uppercase; letter-spacing:.8px;}
+  .kpi .value{letter-spacing:-.8px;}
+
+  /* Menu */
+  .navbar{
+    background:rgba(10,10,9,.82);
+    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
+    border:1px solid var(--border); border-radius:14px;
+  }
+  .nav-link{color:var(--muted); border-radius:10px; font-weight:500; letter-spacing:.1px; border:1px solid transparent; display:inline-flex; align-items:center;}
+  .nav-link:hover{color:var(--text); background:rgba(255,255,255,.04);}
+  .nav-link.active{color:var(--accent); background:rgba(250,204,21,.10); border-color:rgba(250,204,21,.28);}
+  /* Ícones de linha (mesma cor do texto do item) */
+  .nav-link::before{
+    content:''; flex-shrink:0; width:16px; height:16px; margin-right:10px;
+    background-color:currentColor;
+    -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat;
+    -webkit-mask-position:center; mask-position:center;
+    -webkit-mask-size:contain; mask-size:contain;
+  }
+  .nav-link[data-target="section-producao"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-tipo"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 17 2 2 4-4'/%3E%3Cpath d='m3 7 2 2 4-4'/%3E%3Cpath d='M13 6h8'/%3E%3Cpath d='M13 12h8'/%3E%3Cpath d='M13 18h8'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 17 2 2 4-4'/%3E%3Cpath d='m3 7 2 2 4-4'/%3E%3Cpath d='M13 6h8'/%3E%3Cpath d='M13 12h8'/%3E%3Cpath d='M13 18h8'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-indicadores"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3v16a2 2 0 0 0 2 2h16'/%3E%3Cpath d='M18 17V9'/%3E%3Cpath d='M13 17V5'/%3E%3Cpath d='M8 17v-3'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3v16a2 2 0 0 0 2 2h16'/%3E%3Cpath d='M18 17V9'/%3E%3Cpath d='M13 17V5'/%3E%3Cpath d='M8 17v-3'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-parados"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='10' x2='10' y1='15' y2='9'/%3E%3Cline x1='14' x2='14' y1='15' y2='9'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='10' x2='10' y1='15' y2='9'/%3E%3Cline x1='14' x2='14' y1='15' y2='9'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-processos"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-clientes"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16'/%3E%3Crect width='20' height='14' x='2' y='6' rx='2'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16'/%3E%3Crect width='20' height='14' x='2' y='6' rx='2'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-novidades"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.94 14.06 4 20'/%3E%3Cpath d='m12 3 1.9 5.8L20 10l-5.4 2.6L12 18l-1.9-5.4L4 10l6.1-1.2Z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.94 14.06 4 20'/%3E%3Cpath d='m12 3 1.9 5.8L20 10l-5.4 2.6L12 18l-1.9-5.4L4 10l6.1-1.2Z'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-apresentacao"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 3h20'/%3E%3Cpath d='M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3'/%3E%3Cpath d='m7 21 5-5 5 5'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 3h20'/%3E%3Cpath d='M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3'/%3E%3Cpath d='m7 21 5-5 5 5'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-usuarios"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='9' cy='7' r='4'/%3E%3Cpath d='M22 21v-2a4 4 0 0 0-3-3.87'/%3E%3Cpath d='M16 3.13a4 4 0 0 1 0 7.75'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='9' cy='7' r='4'/%3E%3Cpath d='M22 21v-2a4 4 0 0 0-3-3.87'/%3E%3Cpath d='M16 3.13a4 4 0 0 1 0 7.75'/%3E%3C/svg%3E");}
+  .nav-link[data-target="section-atualizacao"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 13v8'/%3E%3Cpath d='M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.24'/%3E%3Cpath d='m8 17 4-4 4 4'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 13v8'/%3E%3Cpath d='M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.24'/%3E%3Cpath d='m8 17 4-4 4 4'/%3E%3C/svg%3E");}
+
+  @media(min-width:1101px){
+    body{padding:28px 32px 28px 272px;}
+    .navbar{
+      position:fixed; top:0; left:0; bottom:0; width:240px;
+      margin:0; border-radius:0; border-width:0 1px 0 0;
+      flex-direction:column; align-items:stretch; flex-wrap:nowrap;
+      padding:24px 16px; overflow-y:auto;
+    }
+    .navbar > div:first-child{flex-direction:column; flex-wrap:nowrap !important; gap:2px !important;}
+    .navbar > div:first-child::before{
+      content:'Menu'; display:block; font-size:10px; color:var(--text-3);
+      letter-spacing:1px; text-transform:uppercase; margin:0 10px 10px;
+    }
+    .navbar > div:last-child{
+      flex-direction:column; align-items:stretch !important; gap:10px !important;
+      padding-top:16px; border-top:1px solid var(--border);
+    }
+    .nav-link{display:flex; width:100%; text-align:left; padding:10px 12px; font-size:13px;}
+  }
+
+  /* Botões em pílula */
+  .tab-btn, .pg-btn, .logout-btn, .file-upload-btn{
+    background:var(--glass); border:1px solid var(--border); color:var(--muted);
+    border-radius:30px; transition:all .2s ease;
+  }
+  .tab-btn:hover, .pg-btn:not(:disabled):hover, .logout-btn:hover, .file-upload-btn:hover{color:var(--accent); border-color:var(--accent);}
+  .tab-btn.active{color:#0a0a09; background:var(--accent); border-color:var(--accent); font-weight:600;}
+  .login-btn{
+    background:linear-gradient(135deg, #facc15, #f59e0b); color:#0a0a09;
+    border-radius:10px; box-shadow:0 8px 24px -10px rgba(250,204,21,.55);
+  }
+
+  /* Campos */
+  select, input[type=text], input[type=password], .login-field input, .file-upload-field{
+    background-color:rgba(255,255,255,.04); border:1px solid var(--border); color:var(--text); border-radius:10px;
+  }
+  select option{background:#1a1918; color:var(--text);}
+  select:focus, input[type=text]:focus, input[type=password]:focus, .login-field input:focus{
+    outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(250,204,21,.14);
+  }
+
+  /* Tabelas */
+  th{
+    background:#121211; color:var(--text-3); font-weight:600;
+    text-transform:uppercase; letter-spacing:.6px; font-size:10.5px;
+    border-bottom:1px solid var(--border);
+  }
+  td{border-bottom:1px solid rgba(255,255,255,.05);}
+  tr:hover td{background:rgba(250,204,21,.035);}
+  .table-wrap{border-radius:10px;}
+  .cliente-row:hover{background:rgba(250,204,21,.035);}
+  .cliente-detalhe-row td{background:rgba(255,255,255,.025);}
+
+  /* Etiquetas */
+  .badge{padding:3px 10px; font-weight:700; letter-spacing:.3px; border:1px solid transparent;}
+  .badge.pendente{background:rgba(251,146,60,.13); color:var(--amber); border-color:rgba(251,146,60,.3);}
+  .badge.execucao{background:rgba(250,204,21,.13); color:var(--accent); border-color:rgba(250,204,21,.3);}
+  .badge.atraso{background:rgba(248,113,113,.13); color:var(--red); border-color:rgba(248,113,113,.3);}
+  .badge.revisao{background:rgba(253,230,138,.12); color:var(--purple); border-color:rgba(253,230,138,.3);}
+  .badge.favoravel{background:rgba(74,222,128,.12); color:var(--green); border-color:rgba(74,222,128,.3);}
+  .badge.acordo{background:rgba(214,211,209,.10); color:var(--teal); border-color:rgba(214,211,209,.28);}
+
+  /* Avisos */
+  .upload-info{background:rgba(250,204,21,.06); border:1px solid rgba(250,204,21,.2); color:var(--muted); border-radius:12px;}
+  .login-error{background:rgba(248,113,113,.10); border-color:rgba(248,113,113,.35);}
+  .upload-success{background:rgba(74,222,128,.10); border-color:rgba(74,222,128,.35);}
+
+  .progress-track{background:rgba(255,255,255,.07);}
+  .chart-wrap-scroll{border-color:var(--border); border-radius:10px;}
+  .chart-wrap-scroll::-webkit-scrollbar-track{background:transparent;}
+  .chart-wrap-scroll::-webkit-scrollbar-thumb{background:rgba(250,204,21,.25); border-color:transparent;}
+
+  /* Login, carregamento e dicas */
+  .login-box{
+    background:rgba(14,14,13,.78);
+    -webkit-backdrop-filter:blur(24px); backdrop-filter:blur(24px);
+    border:1px solid rgba(250,204,21,.18); border-radius:20px;
+    box-shadow:0 24px 70px -24px rgba(0,0,0,.85);
+  }
+  #loadingOverlay{background:rgba(5,5,5,.88);}
+  .mapa-tooltip{background:rgba(10,10,9,.96); border-color:rgba(250,204,21,.25); border-radius:10px; box-shadow:0 8px 32px rgba(0,0,0,.6);}
+  #mapaBrasilProcessos a.estado path{stroke:#070707;}
+
+  /* Modo Apresentação */
+  .apresentacao-container{background:radial-gradient(circle at 15% 0%, #1c1706 0%, #0a0a09 45%, #050505 100%);}
+  .apresentacao-kpi, .comparativo-mensal-col{
+    background:var(--glass); border:1px solid var(--border);
+    -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+  }
+  .slide-insight{background:rgba(250,204,21,.07); border-color:rgba(250,204,21,.3);}
+  .item-montagem, .bloco-slide{background:var(--glass); border-color:var(--border);}
+  .footer-brand{border-top-color:var(--border);}
+
+  /* Bolinha dos títulos: sempre dourada (cor sem significado não deve sugerir alerta) */
+  .card h2 .dot{background:var(--accent) !important;}
+
+  /* Logo oficial (imagem) */
+  .brand-logo-img{display:block; height:96px; width:auto;}
+  .login-box .brand-logo-img{height:auto; width:250px; max-width:100%;}
+  .footer-brand img{width:42px; height:auto; opacity:.85;}
+  @media(max-width:600px){ .brand-logo-img{height:76px;} }
+</style>
+<!-- ===================== FIM DO TEMA NOVO ===================== -->
 </head>
 <body>
 
@@ -900,32 +1179,8 @@ function renderizarComparativo() {
 <div id="loginScreen">
   <div class="login-box">
     <div class="brand">
-      <svg class="brand-logo" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-        <circle cx="50" cy="50" r="49" fill="#15161e" stroke="url(#goldRingLogin)" stroke-width="1.5"/>
-        <defs>
-          <linearGradient id="goldRingLogin" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#f0d878"/>
-            <stop offset="1" stop-color="#a67c27"/>
-          </linearGradient>
-          <linearGradient id="goldFillLogin" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#f3dd8f"/>
-            <stop offset="1" stop-color="#b8912e"/>
-          </linearGradient>
-        </defs>
-        <g fill="none" stroke="url(#goldFillLogin)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="50" y1="24" x2="50" y2="72"/>
-          <line x1="30" y1="34" x2="70" y2="34"/>
-          <path d="M30 34 L20 52 A11 11 0 0 0 40 52 Z"/>
-          <path d="M70 34 L60 52 A11 11 0 0 0 80 52 Z"/>
-        </g>
-        <circle cx="50" cy="24" r="3" fill="url(#goldFillLogin)"/>
-        <path d="M38 74 h24 M34 78 h32" stroke="url(#goldFillLogin)" stroke-width="2.6" stroke-linecap="round"/>
-      </svg>
-      <div>
-        <div class="brand-name">DIRECTUS</div>
-        <div class="brand-sub">Advocacia e Consultoria</div>
-      </div>
-    </div>
+  <img class="brand-logo-img" src="logo-directus.png" alt="Directus Advocacia e Consultoria">
+</div>
     <h1>Acesse o painel de gestão</h1>
     <div class="login-error" id="loginError"></div>
     <form id="loginForm">
@@ -949,33 +1204,7 @@ function renderizarComparativo() {
 <div id="appContent">
 
 <div class="brand">
-  <svg class="brand-logo" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="50" cy="50" r="49" fill="#15161e" stroke="url(#goldRing)" stroke-width="1.5"/>
-    <defs>
-      <linearGradient id="goldRing" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#f0d878"/>
-        <stop offset="1" stop-color="#a67c27"/>
-      </linearGradient>
-      <linearGradient id="goldFill" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0" stop-color="#f3dd8f"/>
-        <stop offset="1" stop-color="#b8912e"/>
-      </linearGradient>
-    </defs>
-    <g fill="none" stroke="url(#goldFill)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-      <line x1="50" y1="24" x2="50" y2="72"/>
-      <line x1="30" y1="34" x2="70" y2="34"/>
-      <path d="M30 34 L20 52 A11 11 0 0 0 40 52 Z"/>
-      <path d="M70 34 L60 52 A11 11 0 0 0 80 52 Z"/>
-      <line x1="20" y1="52" x2="20" y2="52"/>
-      <line x1="80" y1="52" x2="80" y2="52"/>
-    </g>
-    <circle cx="50" cy="24" r="3" fill="url(#goldFill)"/>
-    <path d="M38 74 h24 M34 78 h32" stroke="url(#goldFill)" stroke-width="2.6" stroke-linecap="round"/>
-  </svg>
-  <div>
-    <div class="brand-name">DIRECTUS</div>
-    <div class="brand-sub">Advocacia e Consultoria</div>
-  </div>
+  <img class="brand-logo-img" src="logo-directus.png" alt="Directus Advocacia e Consultoria">
 </div>
 
 <nav class="navbar" id="navbar" style="justify-content:space-between;">
@@ -1071,6 +1300,34 @@ function renderizarComparativo() {
   <div class="card">
     <h2><span class="dot" style="background:var(--red)"></span>Áreas / grupos de trabalho</h2>
     <div class="chart-wrap" id="grupoChartWrap"><canvas id="grupoChart"></canvas></div>
+  </div>
+</div>
+
+<div class="card full" style="margin-bottom:16px;">
+  <h2><span class="dot"></span>Tarefas remarcadas em <span id="anoRemarcadas"></span> (<span id="countRemarcadas"></span>)</h2>
+  <div class="upload-info" id="infoRemarcadas"></div>
+  <div class="kpi-grid" id="kpiGridRemarcadas"></div>
+  <div class="grid3" id="graficosRemarcadas" style="margin-bottom:6px;">
+    <div>
+      <div class="subtitle" style="margin-bottom:8px;">Por responsável</div>
+      <div class="chart-wrap" id="remarcadasRespChartWrap"><canvas id="remarcadasRespChart"></canvas></div>
+    </div>
+    <div>
+      <div class="subtitle" style="margin-bottom:8px;">Tipos de tarefa mais remarcados</div>
+      <div class="chart-wrap" id="remarcadasTipoChartWrap"><canvas id="remarcadasTipoChart"></canvas></div>
+    </div>
+  </div>
+  <div class="filters">
+    <input type="text" id="searchRemarcadas" placeholder="Buscar por tarefa, tipo, processo...">
+    <select id="filterRespRemarcadas"><option value="">Todos os responsáveis</option></select>
+  </div>
+  <div class="table-wrap" style="max-height:480px;">
+    <table id="remarcadasTable">
+      <thead>
+        <tr><th>Percebida em</th><th>Tarefa</th><th>Tipo</th><th>Responsável</th><th>Data fatal</th><th>Data prevista</th><th>Mudança</th><th>Situação atual</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
   </div>
 </div>
 
@@ -1211,8 +1468,8 @@ function renderizarComparativo() {
 
 <div class="card full">
   <h2><span class="dot" style="background:var(--teal)"></span>Processos novos em <span id="anoProcessosNovos"></span> (<span id="countProcessosNovos"></span>)</h2>
-  <div class="subtitle" style="margin-bottom:16px;">Processos distribuídos de 01/01 até a data mais recente presente na planilha carregada — conforme novas planilhas forem chegando, esse número e os gráficos abaixo se atualizam sozinhos.</div>
-  <div class="chart-wrap" id="processosNovosMesChartWrap"><canvas id="processosNovosMesChart"></canvas></div>
+  <div class="subtitle" style="margin-bottom:16px;">Processos novos mês a mês, pelo mês em que o processo entrou no escritório — conforme novas planilhas forem chegando, esse número e os gráficos abaixo se atualizam sozinhos.</div>
+  <div class="chart-wrap" id="processosNovosMesChartWrap" style="height:300px;"><canvas id="processosNovosMesChart"></canvas></div>
 </div>
 
 <div class="card full">
@@ -1318,15 +1575,15 @@ const mesesVisiveis = mesesComDados(DATA.monthly);
 // Gradiente sob a linha de "Concluídas", só um efeito visual (não muda o dado).
 const monthlyCtx = document.getElementById('monthlyChart').getContext('2d');
 const gradienteConcluidas = monthlyCtx.createLinearGradient(0, 0, 0, 280);
-gradienteConcluidas.addColorStop(0, 'rgba(127,168,118,.30)');
-gradienteConcluidas.addColorStop(1, 'rgba(127,168,118,0)');
+gradienteConcluidas.addColorStop(0, 'rgba(74,222,128,.22)');
+gradienteConcluidas.addColorStop(1, 'rgba(74,222,128,0)');
 
 criarGrafico('monthlyChart', {
   type:'bar',
   data:{
     labels: mesesVisiveis.map(m=>m.mes_nome),
     datasets:[
-      {label:'Total', data: mesesVisiveis.map(m=>m.total), backgroundColor:'rgba(111,147,166,.35)', borderRadius:6, borderSkipped:false, order:3, yAxisID:'y'},
+      {label:'Total', data: mesesVisiveis.map(m=>m.total), backgroundColor:COLORS.contexto, borderRadius:6, borderSkipped:false, order:3, yAxisID:'y'},
       {label:'Concluídas', data: mesesVisiveis.map(m=>m.concluidas), type:'line', borderColor:COLORS.green, backgroundColor:gradienteConcluidas, fill:true, tension:.35, pointRadius:3, order:1, yAxisID:'y'},
       {label:'Pendentes', data: mesesVisiveis.map(m=>m.pendentes), type:'line', borderColor:COLORS.amber, backgroundColor:COLORS.amber, tension:.35, pointRadius:3, order:2, yAxisID:'y1'},
     ]
@@ -1335,11 +1592,11 @@ criarGrafico('monthlyChart', {
     responsive:true,
     plugins:{legend:{position:'bottom'}},
     scales:{
-      x:{grid:{color:'#2b2c39'}},
+      x:{grid:{color:COLORS.grade}},
       // Duas escalas: "Total"/"Concluídas" na esquerda, "Pendentes" na direita — sem
       // isso, como Pendentes é um número bem menor, a linha ficava quase reta perto
       // do zero e escondia a variação real mês a mês.
-      y:{grid:{color:'#2b2c39'}, beginAtZero:true, position:'left', title:{display:true, text:'Total / Concluídas'}},
+      y:{grid:{color:COLORS.grade}, beginAtZero:true, position:'left', title:{display:true, text:'Total / Concluídas'}},
       y1:{grid:{display:false}, beginAtZero:true, position:'right', title:{display:true, text:'Pendentes'}, ticks:{color:COLORS.amber}}
     }
   }
@@ -1375,7 +1632,7 @@ criarGrafico('respChart', {
     responsive:true,
     maintainAspectRatio:false,
     plugins:{legend:{position:'bottom'}},
-    scales:{x:{stacked:true, grid:{color:'#2b2c39'}}, y:{stacked:true, grid:{display:false}}}
+    scales:{x:{stacked:true, grid:{color:COLORS.grade}}, y:{stacked:true, grid:{display:false}}}
   }
 });
 
@@ -1401,14 +1658,14 @@ function renderizarTipoChart(categoria) {
     type:'bar',
     data:{
       labels: tipoLabels,
-      datasets:[{data: tipoLabels.map(t=>contagem[t]), backgroundColor:COLORS.teal, borderRadius:5}]
+      datasets:[{data: tipoLabels.map(t=>contagem[t]), backgroundColor:COLORS.serie, borderRadius:5}]
     },
     options:{
       indexAxis:'y',
       responsive:true,
       maintainAspectRatio:false,
       plugins:{legend:{display:false}},
-      scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}
+      scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}
     }
   });
 }
@@ -1429,14 +1686,14 @@ criarGrafico('grupoChart', {
   type:'bar',
   data:{
     labels: grLabels,
-    datasets:[{data: grLabels.map(g=>DATA.grupo_counts[g]), backgroundColor:COLORS.pink, borderRadius:5}]
+    datasets:[{data: grLabels.map(g=>DATA.grupo_counts[g]), backgroundColor:COLORS.serie, borderRadius:5}]
   },
   options:{
     indexAxis:'y',
     responsive:true,
     maintainAspectRatio:false,
     plugins:{legend:{display:false}},
-    scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}
+    scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}
   }
 });
 
@@ -1636,6 +1893,98 @@ document.getElementById('cardRevisaoProximo').style.display = emRevisao.upcoming
 </script>
 
 <script>
+/**
+ * "Tarefas remarcadas": tarefas cuja data prevista ou data fatal mudou de um
+ * envio da planilha de Tarefas para o seguinte (ver processar_remarcacoes no
+ * back-end). Filtra pelo ano em que a mudança foi percebida.
+ */
+function renderizarRemarcacoes() {
+  const dados = REMARCACOES || { eventos: [] };
+  const eventos = (dados.eventos || []).filter(e => e.ano === anoSelecionado);
+  const tarefasUnicas = new Set(eventos.map(e => e.identificador));
+
+  document.getElementById('anoRemarcadas').textContent = anoSelecionado;
+  document.getElementById('countRemarcadas').textContent = tarefasUnicas.size.toLocaleString('pt-BR');
+  document.getElementById('infoRemarcadas').innerHTML = dados.erro
+    ? `<b>Não foi possível carregar as tarefas remarcadas</b> (${esc(dados.erro)}). Se a API acabou de ser atualizada, ela precisa ser reiniciada para ler o código novo.`
+    : (dados.planilhas_comparadas || 0) < 2
+    ? 'Ainda não há duas planilhas de Tarefas para comparar. O acompanhamento começa a partir do próximo envio pela tela de Atualização.'
+    : `Comparação entre as <b>${dados.planilhas_comparadas}</b> planilhas de Tarefas enviadas desde <b>${esc(dados.acompanhamento_desde)}</b> (a mais recente é de ${esc(dados.ultima_comparacao)}). ` +
+      `Conta como remarcada a tarefa ainda em aberto cuja <b>data prevista ou data fatal</b> mudou de um envio para o seguinte. ` +
+      `O Projuris não exporta o histórico de datas, então uma mudança só é percebida no envio seguinte — quanto mais frequente a atualização, mais completo o número.`;
+
+  const adiamentos = eventos.filter(e => e.dias > 0);
+  const adiamentoMedio = adiamentos.length ? Math.round(adiamentos.reduce((a, e) => a + e.dias, 0) / adiamentos.length) : 0;
+  const prazoFatalMudou = new Set(eventos.filter(e => e.fatal_mudou).map(e => e.identificador)).size;
+  const percDoAno = DATA && DATA.total ? (tarefasUnicas.size / DATA.total * 100) : 0;
+  const kpis = [
+    { label: 'Tarefas remarcadas', value: tarefasUnicas.size, cls: 'amber' },
+    { label: 'Com prazo fatal alterado', value: prazoFatalMudou, cls: 'red' },
+    { label: '% das tarefas do ano', valorFormatado: percDoAno.toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + '%', cls: 'accent' },
+    { label: 'Adiamento médio', valorFormatado: adiamentoMedio + (adiamentoMedio === 1 ? ' dia' : ' dias'), cls: 'gray' },
+  ];
+  document.getElementById('kpiGridRemarcadas').innerHTML = kpis.map((k, i) => `
+    <div class="kpi ${k.cls}">
+      <div class="label">${k.label}</div>
+      <div class="value" id="kpiRemarcadasValor${i}">${k.valorFormatado || 0}</div>
+    </div>
+  `).join('');
+  kpis.forEach((k, i) => { if (k.valorFormatado === undefined) animarContador(document.getElementById('kpiRemarcadasValor' + i), k.value); });
+
+  // Responsável pode vir como "Fulana | Beltrano" — cada pessoa conta a tarefa uma vez.
+  const pessoas = (r) => String(r || 'Não atribuído').split('|').map(x => x.trim()).filter(Boolean);
+  const porResp = {};
+  const porTipo = {};
+  eventos.forEach(e => {
+    pessoas(e.responsavel).forEach(n => { porResp[n] = (porResp[n] || 0) + 1; });
+    const tipo = e.tipo || 'Sem tipo';
+    porTipo[tipo] = (porTipo[tipo] || 0) + 1;
+  });
+  const rankResp = Object.entries(porResp).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const rankTipo = Object.entries(porTipo).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  document.getElementById('graficosRemarcadas').style.display = eventos.length ? '' : 'none';
+  const opcoesBarraH = { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade }, ticks: { precision: 0 } }, y: { grid: { display: false } } } };
+  setBarHeight('remarcadasRespChart', rankResp.length, 28, 160);
+  criarGrafico('remarcadasRespChart', { type: 'bar', data: { labels: rankResp.map(e => e[0]), datasets: [{ label: 'Remarcações', data: rankResp.map(e => e[1]), backgroundColor: COLORS.serie, borderRadius: 5 }] }, options: opcoesBarraH });
+  setBarHeight('remarcadasTipoChart', rankTipo.length, 28, 160);
+  criarGrafico('remarcadasTipoChart', { type: 'bar', data: { labels: rankTipo.map(e => e[0]), datasets: [{ label: 'Remarcações', data: rankTipo.map(e => e[1]), backgroundColor: COLORS.serie, borderRadius: 5 }] }, options: opcoesBarraH });
+
+  const mudancaDatas = (antes, depois) => antes === depois ? esc(depois) : `${esc(antes)} → <b>${esc(depois)}</b>`;
+  function remarcadaRow(e) {
+    const dias = e.dias > 0 ? `adiada ${e.dias} dia${e.dias === 1 ? '' : 's'}` : (e.dias < 0 ? `antecipada ${-e.dias} dia${e.dias === -1 ? '' : 's'}` : 'mesmo dia');
+    return `
+      <tr>
+        <td>${esc(e.detectado_em)}</td>
+        <td>${esc(e.identificador)}${e.titulo ? '<br><span style="color:var(--muted); font-size:11.5px;">' + esc(e.titulo) + '</span>' : ''}</td>
+        <td>${esc(e.tipo) || '—'}</td>
+        <td>${esc(e.responsavel)}</td>
+        <td>${mudancaDatas(e.fatal_antes, e.fatal_depois)}</td>
+        <td>${mudancaDatas(e.prevista_antes, e.prevista_depois)}</td>
+        <td>${dias}</td>
+        <td>${esc(e.situacao) || '—'}</td>
+      </tr>
+    `;
+  }
+  const pager = makePaginatedTable('remarcadasTable', remarcadaRow, 15);
+  pager.setData(eventos);
+
+  const selResp = document.getElementById('filterRespRemarcadas');
+  selResp.innerHTML = '<option value="">Todos os responsáveis</option>' +
+    Object.keys(porResp).sort().map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  const inputBusca = document.getElementById('searchRemarcadas');
+  inputBusca.value = '';
+  const aplicar = () => {
+    const q = inputBusca.value.toLowerCase();
+    const resp = selResp.value;
+    pager.setData(eventos.filter(e =>
+      (!q || [e.identificador, e.titulo, e.tipo, e.processo].filter(Boolean).join(' ').toLowerCase().includes(q)) &&
+      (!resp || pessoas(e.responsavel).includes(resp))
+    ));
+  };
+  inputBusca.oninput = aplicar;
+  selResp.onchange = aplicar;
+}
+
 function renderizarProcessosParados() {
   renderizarBlocoParados(STALLED.recentes, '');
 }
@@ -1654,8 +2003,6 @@ function renderizarBlocoParados(dados, sufixo) {
   // ===== KPIs =====
   const stKpis = [
     {label:'Processos parados', value: dados.total, cls:'red'},
-    {label:'Ativos', value: dados.situacao_counts['Ativo']||0, cls:'amber'},
-    {label:'Arquivados', value: dados.situacao_counts['Arquivado']||0, cls:'gray'},
   ];
   el('kpiGridStalled').innerHTML = stKpis.map((k, i) => `
     <div class="kpi ${k.cls}">
@@ -1673,8 +2020,8 @@ function renderizarBlocoParados(dados, sufixo) {
   setBarHeight('stalledAreaChart' + sufixo, stAreaLabels.length);
   criarGrafico('stalledAreaChart' + sufixo, {
     type:'bar',
-    data:{labels: stAreaLabels, datasets:[{data: stAreaLabels.map(a=>dados.area_counts[a]), backgroundColor:COLORS.teal, borderRadius:5}]},
-    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
+    data:{labels: stAreaLabels, datasets:[{data: stAreaLabels.map(a=>dados.area_counts[a]), backgroundColor:COLORS.serie, borderRadius:5}]},
+    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
   });
 
   // ===== Responsável bar =====
@@ -1682,8 +2029,8 @@ function renderizarBlocoParados(dados, sufixo) {
   setBarHeight('stalledRespChart' + sufixo, stRespLabels.length);
   criarGrafico('stalledRespChart' + sufixo, {
     type:'bar',
-    data:{labels: stRespLabels, datasets:[{data: stRespLabels.map(r=>dados.resp_counts[r]), backgroundColor:COLORS.purple, borderRadius:5}]},
-    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
+    data:{labels: stRespLabels, datasets:[{data: stRespLabels.map(r=>dados.resp_counts[r]), backgroundColor:COLORS.serie, borderRadius:5}]},
+    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
   });
 
   // ===== Órgão bar =====
@@ -1691,23 +2038,23 @@ function renderizarBlocoParados(dados, sufixo) {
   setBarHeight('stalledOrgaoChart' + sufixo, stOrgaoLabels.length);
   criarGrafico('stalledOrgaoChart' + sufixo, {
     type:'bar',
-    data:{labels: stOrgaoLabels, datasets:[{data: stOrgaoLabels.map(o=>dados.orgao_counts[o]), backgroundColor:COLORS.amber, borderRadius:5}]},
-    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
+    data:{labels: stOrgaoLabels, datasets:[{data: stOrgaoLabels.map(o=>dados.orgao_counts[o]), backgroundColor:COLORS.serie, borderRadius:5}]},
+    options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
   });
 
   // ===== Polo no processo (Autor x Réu) =====
   const POLO_COLORS = {
-    'Polo Ativo (Autor)': COLORS.red,
-    'Polo Passivo (Réu)': COLORS.gray,
-    'Misto': COLORS.amber,
-    'Não identificado': COLORS.purple,
+    'Polo Ativo (Autor)': COLORS.serie,
+    'Polo Passivo (Réu)': COLORS.neutro,
+    'Misto': COLORS.bronze,
+    'Não identificado': COLORS.neutroEscuro,
   };
   const poloLabels = Object.keys(dados.polo_counts);
   criarGrafico('stalledPoloChart' + sufixo, {
     type:'doughnut',
     data:{
       labels: poloLabels,
-      datasets:[{data: poloLabels.map(l=>dados.polo_counts[l]), backgroundColor: poloLabels.map(l=>POLO_COLORS[l]||COLORS.gray), borderWidth:2, borderColor:'#1d1e29'}]
+      datasets:[{data: poloLabels.map(l=>dados.polo_counts[l]), backgroundColor: poloLabels.map(l=>POLO_COLORS[l]||COLORS.gray), borderWidth:2, borderColor:COLORS.recorte}]
     },
     options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
   });
@@ -1721,13 +2068,13 @@ function renderizarBlocoParados(dados, sufixo) {
   // pra não ocupar espaço à toa.
   const polosPrioridade = [
     {
-      chave: 'Polo Ativo (Autor)', cor: 'var(--red)',
-      corFundo: 'rgba(224,92,92,.08)', corBorda: 'rgba(224,92,92,.3)',
+      chave: 'Polo Ativo (Autor)', cor: '#eab308',
+      corFundo: 'rgba(234,179,8,.08)', corBorda: 'rgba(234,179,8,.32)',
       texto: '<b>Polo Ativo (Autor)</b> — o escritório representa quem busca o direito. São processos que precisam de atenção prioritária: a demora prejudica diretamente o próprio cliente.',
     },
     {
-      chave: 'Misto', cor: 'var(--amber)',
-      corFundo: 'rgba(217,164,65,.08)', corBorda: 'rgba(217,164,65,.3)',
+      chave: 'Misto', cor: '#e2622a',
+      corFundo: 'rgba(194,65,12,.10)', corBorda: 'rgba(194,65,12,.35)',
       texto: '<b>Misto</b> — o escritório representa as duas partes do processo. Situação mais rara, mas que merece uma checagem caso a caso.',
     },
     {
@@ -1736,8 +2083,8 @@ function renderizarBlocoParados(dados, sufixo) {
       texto: '<b>Polo Passivo (Réu)</b> — o escritório representa quem está sendo cobrado/processado. A demora tende a favorecer o cliente, então esses casos podem esperar.',
     },
     {
-      chave: 'Não identificado', cor: 'var(--purple)',
-      corFundo: 'rgba(155,138,166,.08)', corBorda: 'rgba(155,138,166,.3)',
+      chave: 'Não identificado', cor: '#8a837d',
+      corFundo: 'rgba(107,101,96,.10)', corBorda: 'rgba(107,101,96,.35)',
       texto: '<b>Não identificado</b> — a planilha do Projuris não deixou claro se o escritório representa o autor ou o réu nesse processo. Vale checar o cadastro pra não perder esse prazo de vista.',
     },
   ];
@@ -1832,17 +2179,17 @@ function renderizarIndicadores() {
 
 // ===== Polo no processo (produção geral) =====
 const POLO_COLORS_IND = {
-  'Polo Ativo (Autor)': COLORS.red,
-  'Polo Passivo (Réu)': COLORS.gray,
-  'Misto': COLORS.amber,
-  'Não identificado': COLORS.purple,
+  'Polo Ativo (Autor)': COLORS.serie,
+  'Polo Passivo (Réu)': COLORS.neutro,
+  'Misto': COLORS.bronze,
+  'Não identificado': COLORS.neutroEscuro,
 };
 const poloIndLabels = Object.keys(INDICADORES.polo_counts);
 criarGrafico('indicadoresPoloChart', {
   type:'doughnut',
   data:{
     labels: poloIndLabels,
-    datasets:[{data: poloIndLabels.map(l=>INDICADORES.polo_counts[l]), backgroundColor: poloIndLabels.map(l=>POLO_COLORS_IND[l]||COLORS.gray), borderWidth:2, borderColor:'#1d1e29'}]
+    datasets:[{data: poloIndLabels.map(l=>INDICADORES.polo_counts[l]), backgroundColor: poloIndLabels.map(l=>POLO_COLORS_IND[l]||COLORS.gray), borderWidth:2, borderColor:COLORS.recorte}]
   },
   options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
 });
@@ -1852,8 +2199,8 @@ const areaDireitoLabels = Object.keys(INDICADORES.area_direito_counts);
 setBarHeight('areaDireitoChart', areaDireitoLabels.length);
 criarGrafico('areaDireitoChart', {
   type:'bar',
-  data:{labels: areaDireitoLabels, datasets:[{data: areaDireitoLabels.map(a=>INDICADORES.area_direito_counts[a]), backgroundColor:COLORS.purple, borderRadius:5}]},
-  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
+  data:{labels: areaDireitoLabels, datasets:[{data: areaDireitoLabels.map(a=>INDICADORES.area_direito_counts[a]), backgroundColor:COLORS.serie, borderRadius:5}]},
+  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
 });
 
 // ===== Processos novos no ano (a partir da planilha de Processos) =====
@@ -1871,24 +2218,13 @@ document.getElementById('anoProcessosNovos').textContent = anoSelecionado;
 document.getElementById('anoProcessosNovosTipo').textContent = anoSelecionado;
 document.getElementById('countProcessosNovos').textContent = processosDoAno.length.toLocaleString('pt-BR');
 
-// --- Rank por mês: do mês com mais processos novos pro com menos ---
-const NOMES_MESES_PT_IND = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+// --- Mês a mês, em ordem do calendário (mês de entrada do processo no escritório) ---
 const contagemProcessosPorMes = new Array(12).fill(0);
 processosDoAno.forEach(p => {
-  if (!p.data_entrada) return;
-  const mes = parseInt(p.data_entrada.split('/')[1], 10) - 1;
-  if (mes >= 0 && mes <= 11) contagemProcessosPorMes[mes]++;
+  const mes = mesDaDataNoAno(p.data_entrada, anoSelecionado);
+  if (mes !== null) contagemProcessosPorMes[mes]++;
 });
-const rankMesesProcessos = NOMES_MESES_PT_IND
-  .map((nome, i) => [nome, contagemProcessosPorMes[i]])
-  .filter(([, qtd]) => qtd > 0)
-  .sort((a, b) => b[1] - a[1]);
-setBarHeight('processosNovosMesChart', rankMesesProcessos.length);
-criarGrafico('processosNovosMesChart', {
-  type:'bar',
-  data:{labels: rankMesesProcessos.map(e => e[0]), datasets:[{data: rankMesesProcessos.map(e => e[1]), backgroundColor:COLORS.teal, borderRadius:5}]},
-  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
-});
+graficoMesAMes('processosNovosMesChart', anoSelecionado, contagemProcessosPorMes, 'Processos novos');
 
 // --- Rank por tipo de processo (Área do direito), do mais pro menos frequente ---
 const contagemProcessosPorTipo = {};
@@ -1900,8 +2236,8 @@ const rankTiposProcessos = Object.entries(contagemProcessosPorTipo).sort((a, b) 
 setBarHeight('processosNovosTipoChart', rankTiposProcessos.length);
 criarGrafico('processosNovosTipoChart', {
   type:'bar',
-  data:{labels: rankTiposProcessos.map(e => e[0]), datasets:[{data: rankTiposProcessos.map(e => e[1]), backgroundColor:COLORS.pink, borderRadius:5}]},
-  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:'#2b2c39'}}, y:{grid:{display:false}}}}
+  data:{labels: rankTiposProcessos.map(e => e[0]), datasets:[{data: rankTiposProcessos.map(e => e[1]), backgroundColor:COLORS.serie, borderRadius:5}]},
+  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
 });
 
 // ===== Autoatribuídas x Delegadas =====
@@ -1909,7 +2245,7 @@ criarGrafico('delegacaoChart', {
   type:'doughnut',
   data:{
     labels:['Autoatribuídas', 'Delegadas para outra pessoa'],
-    datasets:[{data:[INDICADORES.autoatribuidas, INDICADORES.delegadas], backgroundColor:[COLORS.green, COLORS.accent], borderWidth:2, borderColor:'#1d1e29'}]
+    datasets:[{data:[INDICADORES.autoatribuidas, INDICADORES.delegadas], backgroundColor:[COLORS.serie, COLORS.neutro], borderWidth:2, borderColor:COLORS.recorte}]
   },
   options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
 });
@@ -1931,9 +2267,9 @@ criarGrafico('taskTypeChart', {
   data:{
     labels: ttRespLabels,
     datasets:[
-      {label:'Processual', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].processual), backgroundColor:COLORS.accent, stack:'a', borderRadius:4},
-      {label:'Atendimento/Administrativa', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].atendimento), backgroundColor:COLORS.teal, stack:'a', borderRadius:4},
-      {label:'Outras (sem vínculo)', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].outras), backgroundColor:COLORS.gray, stack:'a', borderRadius:4},
+      {label:'Processual', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].processual), backgroundColor:COLORS.serie, stack:'a', borderRadius:4},
+      {label:'Atendimento/Administrativa', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].atendimento), backgroundColor:COLORS.neutro, stack:'a', borderRadius:4},
+      {label:'Outras (sem vínculo)', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].outras), backgroundColor:COLORS.neutroEscuro, stack:'a', borderRadius:4},
     ]
   },
   options:{
@@ -1941,7 +2277,7 @@ criarGrafico('taskTypeChart', {
     responsive:true,
     maintainAspectRatio:false,
     plugins:{legend:{position:'bottom'}},
-    scales:{x:{stacked:true, grid:{color:'#2b2c39'}}, y:{stacked:true, grid:{display:false}}}
+    scales:{x:{stacked:true, grid:{color:COLORS.grade}}, y:{stacked:true, grid:{display:false}}}
   }
 });
 
@@ -1951,7 +2287,7 @@ criarGrafico('taskTypeDoughnut', {
   type:'doughnut',
   data:{
     labels: ttCatLabels,
-    datasets:[{data: ttCatLabels.map(l=>TASKTYPE.cat_counts[l]), backgroundColor:[COLORS.accent, COLORS.teal, COLORS.gray], borderWidth:2, borderColor:'#1d1e29'}]
+    datasets:[{data: ttCatLabels.map(l=>TASKTYPE.cat_counts[l]), backgroundColor:[COLORS.serie, COLORS.neutro, COLORS.neutroEscuro], borderWidth:2, borderColor:COLORS.recorte}]
   },
   options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
 });
@@ -2482,8 +2818,8 @@ function renderizarProcessos() {
   setBarHeight('processosJusticaChart', justicaLabels.length);
   criarGrafico('processosJusticaChart', {
     type: 'bar',
-    data: { labels: justicaLabels, datasets: [{ data: justicaLabels.map(j => dados.justica_counts[j]), backgroundColor: COLORS.teal, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { display: false } } } }
+    data: { labels: justicaLabels, datasets: [{ data: justicaLabels.map(j => dados.justica_counts[j]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
   });
 
   // ===== Área (bar) =====
@@ -2491,8 +2827,8 @@ function renderizarProcessos() {
   setBarHeight('processosAreaChart', areaLabels.length);
   criarGrafico('processosAreaChart', {
     type: 'bar',
-    data: { labels: areaLabels, datasets: [{ data: areaLabels.map(a => dados.area_counts[a]), backgroundColor: COLORS.purple, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { display: false } } } }
+    data: { labels: areaLabels, datasets: [{ data: areaLabels.map(a => dados.area_counts[a]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
   });
 
   // ===== Estado (bar, top 10) =====
@@ -2500,8 +2836,8 @@ function renderizarProcessos() {
   setBarHeight('processosEstadoChart', estadoLabels.length);
   criarGrafico('processosEstadoChart', {
     type: 'bar',
-    data: { labels: estadoLabels, datasets: [{ data: estadoLabels.map(e => dados.estado_counts[e]), backgroundColor: COLORS.amber, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { display: false } } } }
+    data: { labels: estadoLabels, datasets: [{ data: estadoLabels.map(e => dados.estado_counts[e]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
   });
 
   // ===== Instância (lista de progresso) =====
@@ -2509,17 +2845,17 @@ function renderizarProcessos() {
 
   // ===== Polo no processo (Autor x Réu) =====
   const POLO_COLORS_PROCESSOS = {
-    'Polo Ativo (Autor)': COLORS.red,
-    'Polo Passivo (Réu)': COLORS.gray,
-    'Misto': COLORS.amber,
-    'Não identificado': COLORS.purple,
+    'Polo Ativo (Autor)': COLORS.serie,
+    'Polo Passivo (Réu)': COLORS.neutro,
+    'Misto': COLORS.bronze,
+    'Não identificado': COLORS.neutroEscuro,
   };
   const poloLabelsProcessos = Object.keys(dados.polo_counts);
   criarGrafico('processosPoloChart', {
     type: 'doughnut',
     data: {
       labels: poloLabelsProcessos,
-      datasets: [{ data: poloLabelsProcessos.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsProcessos.map(l => POLO_COLORS_PROCESSOS[l] || COLORS.gray), borderWidth: 2, borderColor: '#1d1e29' }]
+      datasets: [{ data: poloLabelsProcessos.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsProcessos.map(l => POLO_COLORS_PROCESSOS[l] || COLORS.gray), borderWidth: 2, borderColor:COLORS.recorte }]
     },
     options: { responsive: true, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } }, cutout: '62%' }
   });
@@ -2602,7 +2938,7 @@ function normalizarNomeEstadoMapa(s) {
 /** Interpola entre um tom neutro (0 processos) e o dourado de destaque (o estado com mais processos), pra colorir o mapa por volume — igual à lógica de um mapa de calor. */
 function corMapaProcessos(t) {
   const base = [42, 43, 61];   // tom neutro, perto de --panel-2
-  const topo = [212, 175, 55]; // --accent
+  const topo = [250, 204, 21]; // --accent (tema novo; antes [212, 175, 55])
   const r = Math.round(base[0] + (topo[0] - base[0]) * t);
   const g = Math.round(base[1] + (topo[1] - base[1]) * t);
   const b = Math.round(base[2] + (topo[2] - base[2]) * t);
@@ -2701,14 +3037,14 @@ function selecionarEstadoMapaProcessos(nomeEstado) {
   setBarHeight('mapaCidadesChart', labelsCidades.length, 26, 320);
   criarGrafico('mapaCidadesChart', {
     type: 'bar',
-    data: { labels: labelsCidades, datasets: [{ data: cidadesOrdenadas.map(([, v]) => v), backgroundColor: COLORS.amber, borderRadius: 5 }] },
+    data: { labels: labelsCidades, datasets: [{ data: cidadesOrdenadas.map(([, v]) => v), backgroundColor: COLORS.serie, borderRadius: 5 }] },
     options: {
       indexAxis: 'y', responsive: true, maintainAspectRatio: false,
       plugins: {
         legend: { display: false },
         tooltip: { callbacks: { label: (ctx) => ctx.parsed.x.toLocaleString('pt-BR') + ' processo(s)' } },
       },
-      scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { display: false } } },
+      scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } },
     },
   });
 }
@@ -2739,6 +3075,11 @@ function selecionarEstadoMapaProcessos(nomeEstado) {
     <input type="text" id="searchClientes" placeholder="Buscar por nome do cliente...">
     <select id="filterPoloClientes"><option value="">Autor e Réu</option></select>
     <select id="filterAreaClientes"><option value="">Todas as áreas</option></select>
+    <select id="filterAtivoClientes">
+      <option value="">Ativos e inativos</option>
+      <option value="ativo">Só clientes ativos</option>
+      <option value="inativo">Sem processo ativo</option>
+    </select>
     <select id="filterParadoClientes">
       <option value="">Todos os clientes</option>
       <option value="sim">Só com processo parado</option>
@@ -2801,8 +3142,13 @@ function renderizarClientes() {
   const percAutorClientes = totalProcessosClientes ? Math.round((poloAtivoN / totalProcessosClientes) * 100) : 0;
   const percReuClientes = totalProcessosClientes ? Math.round((poloPassivoN / totalProcessosClientes) * 100) : 0;
 
+  // Cliente ativo = tem pelo menos um processo com situação "Ativo" no cadastro.
+  const clienteAtivo = (c) => (c.processos || []).some(p => p.situacao === 'Ativo');
+  const totalClientesAtivos = dados.lista.filter(clienteAtivo).length;
+
   const kpisClientes = [
     { label: 'Clientes distintos', value: dados.total_clientes, cls: 'accent' },
+    { label: 'Clientes ativos (com processo ativo)', value: totalClientesAtivos, cls: 'green' },
     { label: '% dos processos em que somos Autor', valorFormatado: percAutorClientes + '%', cls: 'red' },
     { label: '% dos processos em que somos Réu', valorFormatado: percReuClientes + '%', cls: 'gray' },
   ];
@@ -2821,23 +3167,23 @@ function renderizarClientes() {
   setBarHeight('clientesAreaChart', areaLabelsClientes.length);
   criarGrafico('clientesAreaChart', {
     type: 'bar',
-    data: { labels: areaLabelsClientes, datasets: [{ data: areaLabelsClientes.map(a => dados.area_counts[a]), backgroundColor: COLORS.purple, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#2b2c39' } }, y: { grid: { display: false } } } }
+    data: { labels: areaLabelsClientes, datasets: [{ data: areaLabelsClientes.map(a => dados.area_counts[a]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
   });
 
   // ===== Polo (doughnut) =====
   const POLO_COLORS_CLIENTES = {
-    'Polo Ativo (Autor)': COLORS.red,
-    'Polo Passivo (Réu)': COLORS.gray,
-    'Misto': COLORS.amber,
-    'Não identificado': COLORS.purple,
+    'Polo Ativo (Autor)': COLORS.serie,
+    'Polo Passivo (Réu)': COLORS.neutro,
+    'Misto': COLORS.bronze,
+    'Não identificado': COLORS.neutroEscuro,
   };
   const poloLabelsClientes = Object.keys(dados.polo_counts);
   criarGrafico('clientesPoloChart', {
     type: 'doughnut',
     data: {
       labels: poloLabelsClientes,
-      datasets: [{ data: poloLabelsClientes.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsClientes.map(l => POLO_COLORS_CLIENTES[l] || COLORS.gray), borderWidth: 2, borderColor: '#1d1e29' }]
+      datasets: [{ data: poloLabelsClientes.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsClientes.map(l => POLO_COLORS_CLIENTES[l] || COLORS.gray), borderWidth: 2, borderColor:COLORS.recorte }]
     },
     options: { responsive: true, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } }, cutout: '62%' }
   });
@@ -2901,6 +3247,7 @@ function renderizarClientes() {
     [...new Set(dados.lista.map(c => c.area_principal).filter(Boolean))].sort().map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
 
   const selParadoClientes = document.getElementById('filterParadoClientes');
+  const selAtivoClientes = document.getElementById('filterAtivoClientes');
 
   const inputBuscaClientes = document.getElementById('searchClientes');
   function applyClientesFilters() {
@@ -2908,12 +3255,14 @@ function renderizarClientes() {
     const polo = selPoloClientes.value;
     const area = selAreaClientes.value;
     const parado = selParadoClientes.value;
+    const ativo = selAtivoClientes.value;
     const filtrado = dados.lista.filter(c => {
       const matchesQ = !q || c.nome.toLowerCase().includes(q);
       const matchesPolo = !polo || c.polo === polo;
       const matchesArea = !area || c.area_principal === area;
       const matchesParado = !parado || (parado === 'sim' && c.total_processos_parados > 0);
-      return matchesQ && matchesPolo && matchesArea && matchesParado;
+      const matchesAtivo = !ativo || (ativo === 'ativo' ? clienteAtivo(c) : !clienteAtivo(c));
+      return matchesQ && matchesPolo && matchesArea && matchesParado && matchesAtivo;
     });
     clientesPager.setData(filtrado);
     document.getElementById('countClientes').textContent = filtrado.length.toLocaleString('pt-BR');
@@ -2922,6 +3271,7 @@ function renderizarClientes() {
   selPoloClientes.addEventListener('change', applyClientesFilters);
   selAreaClientes.addEventListener('change', applyClientesFilters);
   selParadoClientes.addEventListener('change', applyClientesFilters);
+  selAtivoClientes.onchange = applyClientesFilters;
 
   // ===== Tarefas por cliente no período (filtro de data livre) =====
   const elTarefasInicio = document.getElementById('clientesTarefasPeriodoInicio');
@@ -3013,13 +3363,15 @@ async function aplicarTarefasPeriodoClientes() {
 
 <div class="tab-panel" id="painel-novidades">
 <h1 id="section-novidades" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg> Novidades do ano</h1>
-<div class="subtitle">Processos novos e desfechos favoráveis de <span id="anoNovidadesTitulo"></span> até hoje</div>
+<div class="subtitle">Processos novos, desfechos favoráveis e processos encerrados de <span id="anoNovidadesTitulo"></span> até hoje</div>
 
 <div class="card full" style="margin-bottom:32px;">
   <h2><span class="dot" style="background:var(--teal)"></span>Novas ações em <span id="anoNovasAcoes"></span> (<span id="countNovasAcoes"></span>)</h2>
   <div class="upload-info">
     Processos ajuizados em <span id="anoNovasAcoes2"></span>, pelo ano do próprio número do processo (CNJ): <b id="resumoNovasAcoes"></b>. Atualiza sozinho conforme a planilha de Processos é enviada na aba Atualização.
   </div>
+  <div class="subtitle" style="margin:4px 0 8px;">Novas ações por mês de entrada</div>
+  <div class="chart-wrap" id="novasAcoesMesChartWrap" style="height:260px; margin-bottom:18px;"><canvas id="novasAcoesMesChart"></canvas></div>
   <div class="filters">
     <input type="text" id="searchNovasAcoes" placeholder="Buscar por processo, cliente, área...">
   </div>
@@ -3037,6 +3389,8 @@ async function aplicarTarefasPeriodoClientes() {
   <h2><span class="dot" style="background:var(--green)"></span>Sentenças e acordos favoráveis em <span id="anoSentencas"></span></h2>
   <div class="upload-info" id="infoSentencas"></div>
   <div class="kpi-grid" id="kpiGridSentencas"></div>
+  <div class="subtitle" style="margin:4px 0 8px;">Decisões por mês</div>
+  <div class="chart-wrap" id="sentencasMesChartWrap" style="height:280px; margin-bottom:18px;"><canvas id="sentencasMesChart"></canvas></div>
   <div class="filters">
     <input type="text" id="searchSentencas" placeholder="Buscar por processo, cliente, parte contrária, resumo...">
     <select id="filterClassificacaoSentencas"><option value="">Todas as classificações</option></select>
@@ -3045,6 +3399,28 @@ async function aplicarTarefasPeriodoClientes() {
     <table id="sentencasTable">
       <thead>
         <tr><th>Data</th><th>Processo</th><th>Cliente</th><th>Parte contrária</th><th>Classificação</th><th>Resumo</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card full" style="margin-bottom:32px;">
+  <h2><span class="dot"></span>Processos encerrados em <span id="anoEncerrados"></span> (<span id="countEncerrados"></span>)</h2>
+  <div class="upload-info">
+    Processos com <b>arquivamento definitivo</b> ou <b>baixa definitiva</b> registrados nos andamentos do tribunal durante o ano (quem foi desarquivado depois fica de fora).
+    O cadastro do Projuris quase nunca tem a data de encerramento preenchida, por isso muitos desses processos ainda aparecem como “Ativo” lá — a coluna “No cadastro” mostra isso.
+  </div>
+  <div class="upload-info" id="erroEncerrados" style="display:none; border-color:rgba(248,113,113,.4);"></div>
+  <div class="subtitle" style="margin:4px 0 8px;">Encerrados por mês</div>
+  <div class="chart-wrap" id="encerradosMesChartWrap" style="height:260px; margin-bottom:18px;"><canvas id="encerradosMesChart"></canvas></div>
+  <div class="filters">
+    <input type="text" id="searchEncerrados" placeholder="Buscar por processo, cliente, área...">
+  </div>
+  <div class="table-wrap" style="max-height:480px;">
+    <table id="encerradosTable">
+      <thead>
+        <tr><th>Data</th><th>Processo</th><th>Cliente</th><th>Área</th><th>Andamento</th><th>No cadastro</th></tr>
       </thead>
       <tbody></tbody>
     </table>
@@ -3089,6 +3465,13 @@ function renderizarNovidades() {
       </tr>
     `;
   }
+  const novasAcoesPorMes = new Array(12).fill(0);
+  novasAcoesDoAno.forEach(p => {
+    const mes = mesDaDataNoAno(p.data_entrada, anoSelecionado);
+    if (mes !== null) novasAcoesPorMes[mes]++;
+  });
+  graficoMesAMes('novasAcoesMesChart', anoSelecionado, novasAcoesPorMes, 'Novas ações');
+
   const novasAcoesPager = makePaginatedTable('novasAcoesTable', novaAcaoRow, 15);
   novasAcoesPager.setData(novasAcoesDoAno);
 
@@ -3125,6 +3508,33 @@ function renderizarNovidades() {
   `).join('');
   kpisSentencas.forEach((k, i) => animarContador(document.getElementById('kpiSentencasValor' + i), k.value));
 
+  // Decisões por mês, empilhadas pela classificação (mesmas cores dos cartões acima).
+  const anoDecisoes = dadosSentencas.ano || anoSelecionado;
+  const CORES_CLASSIFICACAO = { 'Favorável': COLORS.green, 'Parcial': COLORS.amber, 'Acordo': COLORS.serie, 'Revisar': COLORS.neutro };
+  const decisoesPorMes = {};
+  ORDEM_CLASSIFICACAO.forEach(c => { decisoesPorMes[c] = new Array(12).fill(0); });
+  (dadosSentencas.lista || []).forEach(d => {
+    const mes = mesDaDataNoAno(d.data, anoDecisoes);
+    if (mes !== null && decisoesPorMes[d.classificacao]) decisoesPorMes[d.classificacao][mes]++;
+  });
+  const totalPorMesDecisoes = new Array(12).fill(0).map((_, i) => ORDEM_CLASSIFICACAO.reduce((a, c) => a + decisoesPorMes[c][i], 0));
+  const mesesDecisoes = qtdMesesVisiveis(anoDecisoes, totalPorMesDecisoes);
+  criarGrafico('sentencasMesChart', {
+    type: 'bar',
+    data: {
+      labels: NOMES_MESES_CURTOS.slice(0, mesesDecisoes),
+      datasets: ORDEM_CLASSIFICACAO.filter(c => dadosSentencas.classificacao_counts[c]).map(c => ({
+        label: c, data: decisoesPorMes[c].slice(0, mesesDecisoes), backgroundColor: CORES_CLASSIFICACAO[c],
+        stack: 'decisoes', borderRadius: 4, borderColor: COLORS.recorte, borderWidth: { top: 2 }, maxBarThickness: 46,
+      })),
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } },
+      scales: { x: { stacked: true, grid: { display: false } }, y: { stacked: true, grid: { color: COLORS.grade }, beginAtZero: true, ticks: { precision: 0 } } },
+    },
+  });
+
   function sentencaRow(s) {
     return `
       <tr>
@@ -3157,6 +3567,39 @@ function renderizarNovidades() {
   }
   inputBuscaSentencas.addEventListener('input', applySentencasFilters);
   selClassificacaoSentencas.addEventListener('change', applySentencasFilters);
+
+  // ===== Processos encerrados no ano (arquivamento/baixa definitiva nos Andamentos, ver /api/processos-encerrados) =====
+  const dadosEncerrados = ENCERRADOS || { ano: null, total: 0, por_mes: new Array(12).fill(0), lista: [] };
+  const anoEncerrados = dadosEncerrados.ano || anoSelecionado;
+  document.getElementById('anoEncerrados').textContent = anoEncerrados;
+  document.getElementById('countEncerrados').textContent = (dadosEncerrados.total || 0).toLocaleString('pt-BR');
+  document.getElementById('erroEncerrados').innerHTML = dadosEncerrados.erro
+    ? `<b>Não foi possível carregar os processos encerrados</b> (${esc(dadosEncerrados.erro)}). Se a API acabou de ser atualizada, ela precisa ser reiniciada para ler o código novo.`
+    : '';
+  document.getElementById('erroEncerrados').style.display = dadosEncerrados.erro ? '' : 'none';
+  graficoMesAMes('encerradosMesChart', anoEncerrados, dadosEncerrados.por_mes || new Array(12).fill(0), 'Processos encerrados');
+
+  function encerradoRow(p) {
+    return `
+      <tr>
+        <td>${esc(p.data) || '—'}</td>
+        <td>${esc(p.numero_cnj || p.identificador) || '—'}</td>
+        <td>${esc(p.cliente) || '—'}</td>
+        <td>${esc(p.area) || 'Não informado'}</td>
+        <td>${esc(p.evento) || '—'}</td>
+        <td>${esc(p.situacao_cadastro) || '—'}</td>
+      </tr>
+    `;
+  }
+  const encerradosPager = makePaginatedTable('encerradosTable', encerradoRow, 15);
+  encerradosPager.setData(dadosEncerrados.lista || []);
+  const inputBuscaEncerrados = document.getElementById('searchEncerrados');
+  inputBuscaEncerrados.oninput = () => {
+    const q = inputBuscaEncerrados.value.toLowerCase();
+    encerradosPager.setData((dadosEncerrados.lista || []).filter(p =>
+      !q || [p.numero_cnj, p.identificador, p.cliente, p.area, p.evento].filter(Boolean).join(' ').toLowerCase().includes(q)
+    ));
+  };
 }
 </script>
 
@@ -3372,7 +3815,7 @@ function renderizarNovidades() {
 
 <div class="footer-note">Dashboard gerado automaticamente a partir da planilha de tarefas · Total de 1.573 tarefas analisadas · 667 processos distintos</div>
 <div class="footer-brand">
-  <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><g fill="none" stroke="#b8912e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><line x1="50" y1="24" x2="50" y2="72"/><line x1="30" y1="34" x2="70" y2="34"/><path d="M30 34 L20 52 A11 11 0 0 0 40 52 Z"/><path d="M70 34 L60 52 A11 11 0 0 0 80 52 Z"/></g><circle cx="50" cy="24" r="3" fill="#b8912e"/><path d="M38 74 h24 M34 78 h32" stroke="#b8912e" stroke-width="4" stroke-linecap="round"/></svg>
+  <img src="logo-directus-simbolo.png" alt="">
   <span id="footerDate">DIRECTUS · ADVOCACIA E CONSULTORIA</span>
 </div>
 
@@ -3514,7 +3957,25 @@ async function carregarDashboard(abaFinal) {
       SENTENCAS = { ano: null, total: 0, classificacao_counts: {}, lista: [] };
     }
 
+    // Processos encerrados e tarefas remarcadas: mesmo cuidado de "Sentenças" —
+    // se o servidor ainda não tiver esses dados, o resto do painel carrega normalmente.
+    try {
+      ENCERRADOS = await fetchComAuth('/api/processos-encerrados');
+    } catch (erroEncerrados) {
+      if (erroEncerrados.message === 'SESSAO_EXPIRADA') throw erroEncerrados;
+      console.warn('Processos encerrados ainda não disponíveis:', erroEncerrados.message);
+      ENCERRADOS = { ano: null, total: 0, por_mes: new Array(12).fill(0), lista: [], erro: erroEncerrados.message };
+    }
+    try {
+      REMARCACOES = await fetchComAuth('/api/tarefas-remarcadas');
+    } catch (erroRemarcacoes) {
+      if (erroRemarcacoes.message === 'SESSAO_EXPIRADA') throw erroRemarcacoes;
+      console.warn('Tarefas remarcadas ainda não disponíveis:', erroRemarcacoes.message);
+      REMARCACOES = { eventos: [], total_eventos: 0, tarefas_remarcadas: 0, planilhas_comparadas: 0, acompanhamento_desde: null, ultima_comparacao: null, erro: erroRemarcacoes.message };
+    }
+
     renderizarProducao();
+    renderizarRemarcacoes();
     renderizarTiposTarefa();
     renderizarIndicadores();
     renderizarDetalhamento();
@@ -3774,6 +4235,45 @@ function construirContextoApresentacao() {
   const cicloElaborarPeticaoInicial = elaborarPeticaoInicialEntry ? elaborarPeticaoInicialEntry[1] : null;
   const cicloPeticaoInicial = peticaoInicialEntry ? peticaoInicialEntry[1] : null;
 
+  // --- Audiências realizadas: tarefas cujo tipo tem "audiência", concluídas com sucesso,
+  // pela data da conclusão — dentro do ano selecionado ou do período customizado ativo.
+  const dataBrParaIso = (br) => { const p = String(br || '').split('/'); return p.length === 3 ? `${p[2]}-${p[1]}-${p[0]}` : ''; };
+  const dentroDoPeriodoApres = (br) => {
+    const iso = dataBrParaIso(br);
+    if (!iso) return false;
+    return periodoApresentacaoAtivo
+      ? (iso >= periodoApresentacaoAtivo.inicio && iso <= periodoApresentacaoAtivo.fim)
+      : iso.startsWith(String(anoSelecionado) + '-');
+  };
+  const tarefasAudiencia = (TASKLIST || []).filter(t => normalizarTexto(t.tipo).includes('audiencia'));
+  const audienciasRealizadasLista = tarefasAudiencia.filter(t => t.situacao === 'Concluída com sucesso' && dentroDoPeriodoApres(t.data_conclusao || t.data_prevista));
+  const audienciasRealizadas = audienciasRealizadasLista.length;
+  const audienciasNaoRealizadas = tarefasAudiencia.filter(t =>
+    (t.situacao === 'Cancelado' || t.situacao === 'Concluída sem sucesso') && dentroDoPeriodoApres(t.data_conclusao || t.data_prevista)
+  ).length;
+  const grupoDaAudiencia = (tipo) => {
+    const n = normalizarTexto(tipo);
+    if (n.includes('concilia')) return 'Conciliação';
+    if (n.includes('instru')) return 'Instrução e julgamento';
+    if (/\buna\b/.test(n)) return 'UNA';
+    if (n.includes('inaugural') || n.includes('inicial')) return 'Inicial';
+    return 'Audiência (sem tipo específico)';
+  };
+  const audienciasPorTipoObj = {};
+  const audienciasPorMesArr = new Array(12).fill(0);
+  audienciasRealizadasLista.forEach(t => {
+    const g = grupoDaAudiencia(t.tipo);
+    audienciasPorTipoObj[g] = (audienciasPorTipoObj[g] || 0) + 1;
+    const mes = parseInt(String(t.data_conclusao || t.data_prevista).split('/')[1], 10) - 1;
+    if (mes >= 0 && mes <= 11) audienciasPorMesArr[mes]++;
+  });
+  const audienciasPorTipo = Object.entries(audienciasPorTipoObj).sort((a, b) => b[1] - a[1]);
+  let iniAud = 0, fimAud = 11;
+  while (iniAud < fimAud && audienciasPorMesArr[iniAud] === 0) iniAud++;
+  while (fimAud > iniAud && audienciasPorMesArr[fimAud] === 0) fimAud--;
+  const audienciasPorMes = audienciasPorMesArr.slice(iniAud, fimAud + 1).map((total, i) => ({ mes_nome: NOMES_MESES_CURTOS[iniAud + i], total }));
+  const melhorMesAudiencias = audienciasPorMes.reduce((a, b) => (b.total > a.total ? b : a), audienciasPorMes[0] || { mes_nome: '—', total: 0 });
+
   // --- Comparativo mês atual x mês anterior (últimos dois meses com dados no período/ano ativo) ---
   const mesAtual = mensalVisivel.length ? mensalVisivel[mensalVisivel.length - 1] : null;
   const mesAnterior = mensalVisivel.length > 1 ? mensalVisivel[mensalVisivel.length - 2] : null;
@@ -3818,6 +4318,7 @@ function construirContextoApresentacao() {
     catCounts, totalCat,
     mensalVisivel, melhorMes, piorMes, mesMaisPendentes, mediaMensal, tendencia, mensalComVariacao, variacaoMetades,
     maisRapido, maisLento, cicloPeticaoInicial, cicloElaborarPeticaoInicial, mesAtual, mesAnterior,
+    audienciasRealizadas, audienciasNaoRealizadas, audienciasPorTipo, audienciasPorMes, melhorMesAudiencias,
     poloTotal, poloAtivoN, poloPassivoN, poloMistoN, poloNaoIdN, percPoloAtivo, percPoloPassivo, percPoloMisto, percPoloNaoId, percPoloIdentificado,
     totalDelegacao, percAutoatribuidas, criadorOrdenados, topCriador,
     totalRecentes, totalCronicos, totalParados, percCronico, recentesAtivo, cronicosAtivo, cronicosPassivo,
@@ -3825,8 +4326,8 @@ function construirContextoApresentacao() {
   };
 }
 
-const corTicksApres = { color: '#c7c8d4', font: { size: 15 } };
-const corGridApres = { color: '#33344a' };
+const corTicksApres = { color: '#d6d3d1', font: { size: 15 } };
+const corGridApres = { color: 'rgba(255,255,255,.08)' };
 
 const REGISTRO_SLIDES_APRESENTACAO = [
   {
@@ -4030,10 +4531,10 @@ const REGISTRO_SLIDES_APRESENTACAO = [
     id: 'polo-geral', nome: 'Polo no processo (produção geral)',
     html: (ctx) => {
       const poloCategorias = [
-        { nome: 'Polo Ativo (Autor)', desc: 'buscando o direito do cliente', n: ctx.poloAtivoN, perc: ctx.percPoloAtivo, cor: 'var(--red)' },
-        { nome: 'Polo Passivo (Réu)', desc: 'defendendo o cliente', n: ctx.poloPassivoN, perc: ctx.percPoloPassivo, cor: 'var(--gray)' },
-        { nome: 'Misto', desc: 'processo com os dois polos', n: ctx.poloMistoN, perc: ctx.percPoloMisto, cor: 'var(--amber)' },
-        { nome: 'Não identificado', desc: 'ainda sem o polo cadastrado corretamente', n: ctx.poloNaoIdN, perc: ctx.percPoloNaoId, cor: 'var(--purple)' },
+        { nome: 'Polo Ativo (Autor)', desc: 'buscando o direito do cliente', n: ctx.poloAtivoN, perc: ctx.percPoloAtivo, cor: COLORS.serie },
+        { nome: 'Polo Passivo (Réu)', desc: 'defendendo o cliente', n: ctx.poloPassivoN, perc: ctx.percPoloPassivo, cor: COLORS.neutro },
+        { nome: 'Misto', desc: 'processo com os dois polos', n: ctx.poloMistoN, perc: ctx.percPoloMisto, cor: '#e2622a' },
+        { nome: 'Não identificado', desc: 'ainda sem o polo cadastrado corretamente', n: ctx.poloNaoIdN, perc: ctx.percPoloNaoId, cor: '#8a837d' },
       ].filter(c => c.n > 0);
       return `
       <div class="apresentacao-slide">
@@ -4106,6 +4607,32 @@ const REGISTRO_SLIDES_APRESENTACAO = [
             </div>
           </div>
         </div>
+      </div>
+    `,
+  },
+  {
+    id: 'audiencias', nome: 'Audiências realizadas',
+    html: (ctx) => `
+      <div class="apresentacao-slide slide-com-texto">
+        <div class="slide-titulo">Audiências realizadas</div>
+        <div class="slide-corpo">
+          <div class="slide-col-grafico"><canvas id="apresChartAudiencias"></canvas></div>
+          <div class="slide-col-texto">
+            <div class="slide-destaque" style="color:var(--accent);">${ctx.audienciasRealizadas.toLocaleString('pt-BR')}</div>
+            <div class="slide-destaque-legenda">audiências realizadas no ${periodoRotuloPalavra()}</div>
+            <div class="slide-lista-numerica" style="margin-top:22px;">
+              ${ctx.audienciasPorTipo.map(([nome, valor]) => `
+                <div class="item"><span class="nome">${esc(nome)}</span><span class="num">${valor.toLocaleString('pt-BR')}</span></div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+        ${ctx.audienciasRealizadas ? `
+        <div class="slide-insight" style="max-width:1100px; margin-top:20px;">
+          <span class="icone">⚖️</span>
+          <span><b>${esc(ctx.melhorMesAudiencias.mes_nome)}</b> foi o mês com mais audiências (${ctx.melhorMesAudiencias.total.toLocaleString('pt-BR')}).
+          ${ctx.audienciasNaoRealizadas ? `Outras <b>${ctx.audienciasNaoRealizadas.toLocaleString('pt-BR')}</b> foram canceladas ou não aconteceram no ${periodoRotuloPalavra()}.` : ''}</span>
+        </div>` : ''}
       </div>
     `,
   },
@@ -4359,14 +4886,7 @@ const REGISTRO_SLIDES_APRESENTACAO = [
     id: 'resumo', nome: 'Resumo do ano',
     html: (ctx) => `
       <div class="apresentacao-slide">
-        <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" style="width:56px; height:56px; margin-bottom:12px;">
-          <circle cx="50" cy="50" r="49" fill="#15161e" stroke="url(#goldRingApres)" stroke-width="1.5"/>
-          <defs><linearGradient id="goldRingApres" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f0d878"/><stop offset="1" stop-color="#a67c27"/></linearGradient></defs>
-          <g fill="none" stroke="url(#goldRingApres)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="50" y1="24" x2="50" y2="72"/><line x1="30" y1="34" x2="70" y2="34"/>
-            <path d="M30 34 L20 52 A11 11 0 0 0 40 52 Z"/><path d="M70 34 L60 52 A11 11 0 0 0 80 52 Z"/>
-          </g>
-        </svg>
+        <img src="logo-directus.png" alt="Directus Advocacia e Consultoria" style="width:200px; height:auto; margin-bottom:14px;">
         <div class="slide-titulo" style="font-size:30px;">Resumo do ${periodoRotuloPalavra()}</div>
         <div class="slide-lista-numerica" style="max-width:680px; width:100%; margin-top:10px;">
           <div class="item"><span class="nome">Tarefas no ${periodoRotuloPalavra()}</span><span class="num">${ctx.totalTarefas.toLocaleString('pt-BR')}</span></div>
@@ -4388,16 +4908,27 @@ const REGISTRO_SLIDES_APRESENTACAO = [
  * mesma página) precisam poder chamar a mesma lógica em canvases diferentes.
  */
 const INICIAR_GRAFICOS_APRESENTACAO = {
+  audiencias: (canvasId, ctx) => {
+    criarGrafico(canvasId, {
+      type: 'bar',
+      data: { labels: ctx.audienciasPorMes.map(m => m.mes_nome), datasets: [{ label: 'Audiências realizadas', data: ctx.audienciasPorMes.map(m => m.total), backgroundColor: COLORS.serie, borderRadius: 8, maxBarThickness: 56 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: { x: { ticks: corTicksApres, grid: { display: false } }, y: { ticks: Object.assign({ precision: 0 }, corTicksApres), grid: corGridApres, beginAtZero: true } },
+      },
+    });
+  },
   evolucao: (canvasId, ctx) => {
     const gradiente = document.getElementById(canvasId).getContext('2d').createLinearGradient(0, 0, 0, 260);
-    gradiente.addColorStop(0, 'rgba(127,168,118,.35)');
-    gradiente.addColorStop(1, 'rgba(127,168,118,0)');
+    gradiente.addColorStop(0, 'rgba(74,222,128,.25)');
+    gradiente.addColorStop(1, 'rgba(74,222,128,0)');
     criarGrafico(canvasId, {
       type: 'bar',
       data: {
         labels: ctx.mensalVisivel.map(m => m.mes_nome),
         datasets: [
-          { label: 'Total', data: ctx.mensalVisivel.map(m => m.total), backgroundColor: 'rgba(111,147,166,.5)', borderRadius: 8 },
+          { label: 'Total', data: ctx.mensalVisivel.map(m => m.total), backgroundColor: COLORS.contexto, borderRadius: 8 },
           { label: 'Concluídas', type: 'line', data: ctx.mensalVisivel.map(m => m.concluidas), borderColor: COLORS.green, backgroundColor: gradiente, fill: true, borderWidth: 4, tension: .35, pointRadius: 5 },
         ],
       },
@@ -4412,7 +4943,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
     setBarHeight(canvasId, ctx.respTop8.length, 34, 260);
     criarGrafico(canvasId, {
       type: 'bar',
-      data: { labels: ctx.respTop8.map(r => r[0]), datasets: [{ data: ctx.respTop8.map(r => r[1]), backgroundColor: COLORS.purple, borderRadius: 8 }] },
+      data: { labels: ctx.respTop8.map(r => r[0]), datasets: [{ data: ctx.respTop8.map(r => r[1]), backgroundColor: COLORS.serie, borderRadius: 8 }] },
       options: {
         indexAxis: 'y', responsive: true, maintainAspectRatio: false,
         plugins: { legend: { display: false } },
@@ -4425,7 +4956,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
     setBarHeight(canvasId, top8.length, 34, 260);
     criarGrafico(canvasId, {
       type: 'bar',
-      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.teal, borderRadius: 8 }] },
+      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.serie, borderRadius: 8 }] },
       options: {
         indexAxis: 'y', responsive: true, maintainAspectRatio: false,
         plugins: { legend: { display: false } },
@@ -4438,7 +4969,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
     setBarHeight(canvasId, top8.length, 34, 260);
     criarGrafico(canvasId, {
       type: 'bar',
-      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.accent, borderRadius: 8 }] },
+      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.serie, borderRadius: 8 }] },
       options: {
         indexAxis: 'y', responsive: true, maintainAspectRatio: false,
         plugins: { legend: { display: false } },
@@ -4451,7 +4982,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
     setBarHeight(canvasId, top8.length, 34, 260);
     criarGrafico(canvasId, {
       type: 'bar',
-      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.teal, borderRadius: 8 }] },
+      data: { labels: top8.map(t => t[0]), datasets: [{ data: top8.map(t => t[1]), backgroundColor: COLORS.serie, borderRadius: 8 }] },
       options: {
         indexAxis: 'y', responsive: true, maintainAspectRatio: false,
         plugins: { legend: { display: false } },
@@ -4462,20 +4993,20 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
   categoria: (canvasId, ctx) => {
     criarGrafico(canvasId, {
       type: 'doughnut',
-      data: { labels: Object.keys(ctx.catCounts), datasets: [{ data: Object.values(ctx.catCounts), backgroundColor: [COLORS.accent, COLORS.teal, COLORS.gray], borderWidth: 3, borderColor: '#0a0a10' }] },
+      data: { labels: Object.keys(ctx.catCounts), datasets: [{ data: Object.values(ctx.catCounts), backgroundColor: [COLORS.serie, COLORS.neutro, COLORS.neutroEscuro], borderWidth: 3, borderColor:COLORS.recorte }] },
       options: { responsive: true, plugins: { legend: { display: false } }, cutout: '68%' },
     });
   },
   'polo-geral': (canvasId, ctx) => {
     const poloEntradas = [
-      ['Polo Ativo (Autor)', ctx.poloAtivoN, COLORS.red],
-      ['Polo Passivo (Réu)', ctx.poloPassivoN, COLORS.gray],
-      ['Misto', ctx.poloMistoN, COLORS.amber],
-      ['Não identificado', ctx.poloNaoIdN, COLORS.purple],
+      ['Polo Ativo (Autor)', ctx.poloAtivoN, COLORS.serie],
+      ['Polo Passivo (Réu)', ctx.poloPassivoN, COLORS.neutro],
+      ['Misto', ctx.poloMistoN, COLORS.bronze],
+      ['Não identificado', ctx.poloNaoIdN, COLORS.neutroEscuro],
     ].filter(e => e[1] > 0);
     criarGrafico(canvasId, {
       type: 'doughnut',
-      data: { labels: poloEntradas.map(e => e[0]), datasets: [{ data: poloEntradas.map(e => e[1]), backgroundColor: poloEntradas.map(e => e[2]), borderWidth: 3, borderColor: '#0a0a10' }] },
+      data: { labels: poloEntradas.map(e => e[0]), datasets: [{ data: poloEntradas.map(e => e[1]), backgroundColor: poloEntradas.map(e => e[2]), borderWidth: 3, borderColor:COLORS.recorte }] },
       options: { responsive: true, plugins: { legend: { display: false } }, cutout: '68%' },
     });
   },
@@ -4484,7 +5015,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
     setBarHeight(canvasId, top8.length, 34, 260);
     criarGrafico(canvasId, {
       type: 'bar',
-      data: { labels: top8.map(a => a[0]), datasets: [{ data: top8.map(a => a[1]), backgroundColor: COLORS.purple, borderRadius: 8 }] },
+      data: { labels: top8.map(a => a[0]), datasets: [{ data: top8.map(a => a[1]), backgroundColor: COLORS.serie, borderRadius: 8 }] },
       options: {
         indexAxis: 'y', responsive: true, maintainAspectRatio: false,
         plugins: { legend: { display: false } },
@@ -4495,7 +5026,7 @@ const INICIAR_GRAFICOS_APRESENTACAO = {
   delegacao: (canvasId, ctx) => {
     criarGrafico(canvasId, {
       type: 'doughnut',
-      data: { labels: ['Autoatribuídas', 'Delegadas'], datasets: [{ data: [INDICADORES.autoatribuidas, INDICADORES.delegadas], backgroundColor: [COLORS.green, COLORS.accent], borderWidth: 3, borderColor: '#0a0a10' }] },
+      data: { labels: ['Autoatribuídas', 'Delegadas'], datasets: [{ data: [INDICADORES.autoatribuidas, INDICADORES.delegadas], backgroundColor: [COLORS.serie, COLORS.neutro], borderWidth: 3, borderColor:COLORS.recorte }] },
       options: { responsive: true, plugins: { legend: { display: false } }, cutout: '68%' },
     });
   },
@@ -4546,6 +5077,7 @@ function obterCamposNumericosDisponiveis(ctx) {
     { id: 'cronicosAtivo', rotulo: 'Crônicos em polo ativo', valor: ctx.cronicosAtivo },
     { id: 'autoatribuidas', rotulo: 'Tarefas autoatribuídas', valor: INDICADORES.autoatribuidas },
     { id: 'delegadas', rotulo: 'Tarefas delegadas', valor: INDICADORES.delegadas },
+    { id: 'audienciasRealizadas', rotulo: `Audiências realizadas no ${periodoRotuloPalavra()}`, valor: ctx.audienciasRealizadas },
     { id: 'melhorMesNome', rotulo: `Melhor mês do ${periodoRotuloPalavra()}`, valor: ctx.melhorMes.mes_nome },
     { id: 'melhorMesValor', rotulo: 'Tarefas no melhor mês', valor: ctx.melhorMes.total },
   ];
@@ -4670,6 +5202,7 @@ function renderizarApresentacao() {
     evolucao: 'apresChartMensal', responsaveis: 'apresChartResp', tipos: 'apresChartTipo',
     'tipos-processual': 'apresChartTipoProcessual', 'tipos-atendimento': 'apresChartTipoAtendimento',
     categoria: 'apresChartCategoria', 'polo-geral': 'apresChartPolo', area: 'apresChartArea', delegacao: 'apresChartDelegacao',
+    audiencias: 'apresChartAudiencias',
   };
   slidesParaExibir.forEach(s => {
     if (s.initCharts) {
