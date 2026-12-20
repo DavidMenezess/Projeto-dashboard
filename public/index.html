@@ -1908,7 +1908,7 @@ function renderizarRemarcacoes() {
   document.getElementById('infoRemarcadas').innerHTML = dados.erro
     ? `<b>Não foi possível carregar as tarefas remarcadas</b> (${esc(dados.erro)}). Se a API acabou de ser atualizada, ela precisa ser reiniciada para ler o código novo.`
     : (dados.planilhas_comparadas || 0) < 2
-    ? 'Ainda não há duas planilhas de Tarefas para comparar. O acompanhamento começa a partir do próximo envio pela tela de Atualização.'
+    ? 'Nenhuma remarcação registrada ainda. A partir de agora, cada mudança de data prevista ou fatal é registrada automaticamente na sincronização diária com o ProJuris.'
     : `Comparação entre as <b>${dados.planilhas_comparadas}</b> planilhas de Tarefas enviadas desde <b>${esc(dados.acompanhamento_desde)}</b> (a mais recente é de ${esc(dados.ultima_comparacao)}). ` +
       `Conta como remarcada a tarefa ainda em aberto cuja <b>data prevista ou data fatal</b> mudou de um envio para o seguinte. ` +
       `O Projuris não exporta o histórico de datas, então uma mudança só é percebida no envio seguinte — quanto mais frequente a atualização, mais completo o número.`;
@@ -3368,7 +3368,7 @@ async function aplicarTarefasPeriodoClientes() {
 <div class="card full" style="margin-bottom:32px;">
   <h2><span class="dot" style="background:var(--teal)"></span>Novas ações em <span id="anoNovasAcoes"></span> (<span id="countNovasAcoes"></span>)</h2>
   <div class="upload-info">
-    Processos ajuizados em <span id="anoNovasAcoes2"></span>, pelo ano do próprio número do processo (CNJ): <b id="resumoNovasAcoes"></b>. Atualiza sozinho conforme a planilha de Processos é enviada na aba Atualização.
+    Processos ajuizados em <span id="anoNovasAcoes2"></span>, pelo ano do próprio número do processo (CNJ): <b id="resumoNovasAcoes"></b>. Atualiza sozinho com a sincronização diária do ProJuris.
   </div>
   <div class="subtitle" style="margin:4px 0 8px;">Novas ações por mês de entrada</div>
   <div class="chart-wrap" id="novasAcoesMesChartWrap" style="height:260px; margin-bottom:18px;"><canvas id="novasAcoesMesChart"></canvas></div>
@@ -3772,27 +3772,35 @@ function renderizarNovidades() {
 
 <div class="tab-panel" id="painel-atualizacao">
 <h1 id="section-atualizacao" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg> Atualização</h1>
-<div class="subtitle">Envie a planilha mais recente para atualizar os dados do dashboard, sem precisar de suporte técnico</div>
+<div class="subtitle">Os dados vêm direto do ProJuris: atualizam sozinhos todo dia de manhã, ou na hora pelo botão abaixo</div>
 
 <div class="card full" style="margin-bottom:16px;">
-  <h2><span class="dot" style="background:var(--accent)"></span>Enviar planilha atualizada</h2>
+  <h2><span class="dot" style="background:var(--accent)"></span>Sincronização com o ProJuris</h2>
+  <div class="upload-info">
+    Todo dia, entre 5h e 7h, o painel busca no ProJuris os processos, andamentos e tarefas novos ou alterados
+    e recalcula todos os números. Se precisar dos dados de agora, clique em <b>Atualizar agora</b>
+    (leva de 2 a 4 minutos — pode continuar usando o painel enquanto isso).
+  </div>
+  <div id="statusSincronizacao" style="font-size:13px; line-height:1.7; margin:10px 0 14px;">Carregando situação da sincronização...</div>
+  <button type="button" class="login-btn" id="btnAtualizarAgora" style="margin-top:0; max-width:260px;">Atualizar agora</button>
+  <div id="progressoSincronizacao" style="font-size:13px; margin-top:12px;"></div>
+  <div class="login-error" id="erroSincronizacao" style="margin-top:12px;"></div>
+  <div class="upload-success" id="sucessoSincronizacao"></div>
+</div>
+
+<div class="card full" style="margin-bottom:16px;">
+  <h2><span class="dot" style="background:var(--accent)"></span>Lista revisada de decisões favoráveis</h2>
 
   <div class="upload-info">
-    Escolha qual dado você quer atualizar e envie a planilha exportada do Projuris — <b>o nome do arquivo não importa</b>,
-    só o conteúdo. Conferimos se as colunas batem com o tipo escolhido antes de aplicar qualquer mudança:
-    linhas a mais ou a menos e colunas extras não são problema (são ajustadas/ignoradas automaticamente),
-    mas se a planilha enviada não for do tipo certo — ou estiver faltando alguma coluna que usamos —,
-    avisamos o motivo e <b>nada é alterado</b>.
+    Processos, andamentos e tarefas não precisam mais de planilha. A única que continua manual é a
+    <b>lista revisada de decisões favoráveis</b> (aba Sentenças): envie a planilha completa e ela substitui a lista anterior.
+    Conferimos as colunas antes de aplicar — se faltar alguma, avisamos o motivo e <b>nada é alterado</b>.
   </div>
 
   <form id="formAtualizarPlanilha" style="display:grid; grid-template-columns:1fr 1fr auto; gap:12px; align-items:end;">
     <div class="login-field" style="margin-bottom:0;">
       <label for="tipoPlanilhaAtualizacao">Qual planilha você quer atualizar?</label>
       <select id="tipoPlanilhaAtualizacao" style="width:100%;">
-        <option value="tarefas">Tarefas</option>
-        <option value="processos_parados">Processos Parados</option>
-        <option value="processos">Processos</option>
-        <option value="andamentos">Andamentos</option>
         <option value="decisoes">Decisões favoráveis (lista revisada)</option>
       </select>
     </div>
@@ -3813,7 +3821,7 @@ function renderizarNovidades() {
 
 </div><!-- fim painel-atualizacao -->
 
-<div class="footer-note">Dashboard gerado automaticamente a partir da planilha de tarefas · Total de 1.573 tarefas analisadas · 667 processos distintos</div>
+<div class="footer-note">Dados sincronizados automaticamente com o ProJuris</div>
 <div class="footer-brand">
   <img src="logo-directus-simbolo.png" alt="">
   <span id="footerDate">DIRECTUS · ADVOCACIA E CONSULTORIA</span>
@@ -3914,6 +3922,7 @@ async function carregarDashboard(abaFinal) {
   // estava só porque os dados foram recarregados em seguida ao envio da planilha.
   abaFinal = abaFinal || 'section-producao';
   document.getElementById('loadingOverlay').classList.add('show');
+  carregarStatusSincronizacao();
   try {
     usuarioAtual = await fetchComAuth('/me');
     document.getElementById('usuarioLogadoLabel').textContent =
@@ -5653,6 +5662,71 @@ document.getElementById('formNovoUsuario').addEventListener('submit', async (eve
   } finally {
     botao.disabled = false;
     botao.textContent = 'Cadastrar';
+  }
+});
+
+
+// ===== Sincronização com o ProJuris — status e botão "Atualizar agora" =====
+const ETAPAS_SINCRONIZACAO = [
+  ['processos', 'Processos'],
+  ['andamentos', 'Andamentos dos últimos 7 dias'],
+  ['tarefas', 'Tarefas'],
+  ['calcular', 'Recalculando os números do painel'],
+];
+
+function formatarDataHoraBR(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+async function carregarStatusSincronizacao() {
+  const alvo = document.getElementById('statusSincronizacao');
+  if (!alvo) return;
+  try {
+    const st = await fetchComAuth('/api/sincronizacao');
+    const porEtapa = Object.fromEntries((st.etapas || []).map(e => [e.etapa, e]));
+    const linhas = ETAPAS_SINCRONIZACAO.map(([chave, nome]) => {
+      const e = porEtapa[chave];
+      if (!e) return `<div>• ${nome}: <span style="color:var(--muted)">ainda não rodou</span></div>`;
+      const ok = e.sucesso ? '<span style="color:#16a34a">OK</span>' : '<span style="color:#dc2626">falhou</span>';
+      const extra = e.sucesso ? (e.registros != null ? ` · ${Number(e.registros).toLocaleString('pt-BR')} registro(s)` : '') : (e.mensagem ? ` · ${e.mensagem}` : '');
+      return `<div>• ${nome}: ${ok} em ${formatarDataHoraBR(e.concluido_em)}${extra}</div>`;
+    });
+    alvo.innerHTML = `<div style="margin-bottom:6px;"><b>Números do painel calculados em:</b> ${formatarDataHoraBR(st.dados_calculados_em)}</div>` + linhas.join('');
+  } catch (erro) {
+    alvo.textContent = 'Não foi possível consultar a situação da sincronização: ' + (erro.message || erro);
+  }
+}
+
+document.getElementById('btnAtualizarAgora').addEventListener('click', async () => {
+  const botao = document.getElementById('btnAtualizarAgora');
+  const progresso = document.getElementById('progressoSincronizacao');
+  const erroEl = document.getElementById('erroSincronizacao');
+  const sucessoEl = document.getElementById('sucessoSincronizacao');
+  erroEl.classList.remove('show');
+  sucessoEl.classList.remove('show');
+  botao.disabled = true;
+  botao.textContent = 'Atualizando...';
+  const inicio = Date.now();
+  try {
+    for (let i = 0; i < ETAPAS_SINCRONIZACAO.length; i++) {
+      const [chave, nome] = ETAPAS_SINCRONIZACAO[i];
+      progresso.textContent = `Etapa ${i + 1} de ${ETAPAS_SINCRONIZACAO.length}: ${nome}...`;
+      await fetchComAuth('/api/sincronizar/' + chave, { method: 'POST' });
+    }
+    const segundos = Math.round((Date.now() - inicio) / 1000);
+    progresso.textContent = '';
+    sucessoEl.textContent = `Dados atualizados com o ProJuris em ${segundos} segundos.`;
+    sucessoEl.classList.add('show');
+    await carregarDashboard('section-atualizacao');
+  } catch (erro) {
+    progresso.textContent = '';
+    erroEl.textContent = (erro.message || 'Não foi possível atualizar.') + ' Os dados anteriores continuam valendo.';
+    erroEl.classList.add('show');
+  } finally {
+    botao.disabled = false;
+    botao.textContent = 'Atualizar agora';
+    carregarStatusSincronizacao();
   }
 });
 

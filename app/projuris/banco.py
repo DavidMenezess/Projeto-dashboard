@@ -90,6 +90,7 @@ def gravar_tarefas(con, linhas):
                     "data_fatal_antes": fatal_antes, "data_fatal_depois": l["data_fatal"],
                     "fatal_mudou": fatal_antes != l["data_fatal"], "dias": dias,
                     "tipo": l["tipo"], "responsaveis": l["responsaveis"], "situacao": l["situacao"],
+                    "titulo": l["titulo"], "processo": l["numero_processo"],
                 })
     n = _upsert(con, "painel.tarefas", COLUNAS_TAREFA, "identificador", linhas)
     if remarcacoes:

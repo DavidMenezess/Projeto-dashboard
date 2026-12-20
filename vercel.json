@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/main.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{data/**,scripts/**,public/**,frontend/**,**/__pycache__/**,*.md}"
+    }
+  },
+  "crons": [
+    { "path": "/api/cron/diario", "schedule": "0 8 * * *" },
+    { "path": "/api/cron/tarefas", "schedule": "0 8 * * *" },
+    { "path": "/api/cron/calcular", "schedule": "0 9 * * *" }
+  ]
+}

@@ -54,6 +54,7 @@ def mostrar(resultado):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--desde", type=int, default=2023, help="ano inicial dos andamentos (padrão 2023)")
+    parser.add_argument("--ate", type=int, default=None, help="ano final dos andamentos (padrão: ano atual)")
     parser.add_argument("--etapas", default="processos,detalhes,tarefas,andamentos")
     args = parser.parse_args()
     etapas = [e.strip() for e in args.etapas.split(",")]
@@ -80,7 +81,7 @@ def main():
     if "andamentos" in etapas:
         print(f"4) Andamentos desde {args.desde} (um ano por vez)")
         hoje = date.today()
-        for ano in range(args.desde, hoje.year + 1):
+        for ano in range(args.desde, (args.ate or hoje.year) + 1):
             fim = date(ano, 12, 31) if ano < hoje.year else hoje
             mostrar(sync.sincronizar_andamentos(cliente, url, data_inicio=date(ano, 1, 1), data_fim=fim,
                                                 progresso=barra(f"andamentos {ano}"), etapa=f"carga_andamentos_{ano}"))

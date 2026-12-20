@@ -94,8 +94,38 @@ def _detectar_engine_excel(caminho_arquivo: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# "Planilhas virtuais" — desde a migração para a API do ProJuris + Neon, os
+# dados não vêm mais de arquivos Excel: app/fonte_neon.py monta, a partir do
+# banco, DataFrames com EXATAMENTE as mesmas colunas e formatos das planilhas
+# exportadas, e os registra aqui com um nome (ex: "neon:tarefas"). Quando
+# alguém pede para "ler" esse nome, _ler_excel devolve o DataFrame em vez de
+# abrir um arquivo — assim toda a lógica de cálculo abaixo continua igual.
+# ---------------------------------------------------------------------------
+FONTE_VIRTUAL: dict[str, pd.DataFrame] = {}
+
+
+def registrar_fonte_virtual(nome: str, df: pd.DataFrame) -> None:
+    FONTE_VIRTUAL[nome] = df
+
+
+def _ler_virtual(nome: str, **kwargs) -> pd.DataFrame:
+    df = FONTE_VIRTUAL[nome].copy()
+    if kwargs.get("header", 0) is None:
+        # Pedido de "linhas cruas" (usado só para achar a linha do cabeçalho):
+        # devolve o próprio cabeçalho como primeira linha.
+        return pd.DataFrame([list(df.columns)])
+    if kwargs.get("dtype") is str:
+        df = df.astype(object).where(df.notna(), None).astype(str).replace({"None": "", "NaT": "", "nan": ""})
+    if kwargs.get("nrows"):
+        df = df.head(kwargs["nrows"])
+    return df
+
+
 def _ler_excel(caminho_arquivo: str, **kwargs) -> pd.DataFrame:
     """Wrapper de pd.read_excel que escolhe o motor pelo CONTEÚDO real do arquivo (ver _detectar_engine_excel) em vez da extensão do nome — todo o resto do módulo lê arquivos Excel por aqui, nunca direto com pd.read_excel."""
+    if caminho_arquivo in FONTE_VIRTUAL:
+        return _ler_virtual(caminho_arquivo, **kwargs)
     engine = _detectar_engine_excel(caminho_arquivo)
     if engine:
         kwargs.setdefault("engine", engine)
@@ -122,6 +152,8 @@ def _localizar_linha_cabecalho(caminho_arquivo: str, coluna_marcador: str, sheet
     processamento normal de todo dia, ou reportar "planilha inválida", na
     validação de um arquivo novo.
     """
+    if caminho_arquivo in FONTE_VIRTUAL:
+        return 0 if coluna_marcador in FONTE_VIRTUAL[caminho_arquivo].columns else None
     kwargs = {"header": None, "nrows": max_linhas}
     if sheet_name:
         kwargs["sheet_name"] = sheet_name
@@ -1194,7 +1226,7 @@ def _ler_decisoes_revisadas(caminho_decisoes: str, ano: int) -> list[dict]:
     datas_txt = df["Data"].astype(str).str.strip()
     # Aceita tanto texto "dd/mm/aaaa" quanto data de verdade do Excel (caso alguém edite a planilha)
     df["Data_dt"] = pd.to_datetime(datas_txt, format="%d/%m/%Y", errors="coerce").fillna(
-        pd.to_datetime(datas_txt, errors="coerce")
+        pd.to_datetime(datas_txt, dayfirst=True, errors="coerce")
     )
     df = df[df["Data_dt"].dt.year == ano]
 
@@ -1228,7 +1260,7 @@ def processar_decisoes(caminho_andamentos: str, caminho_processos: str, caminho_
     revisão (como "Revisar"). Ver o comentário grande acima.
     """
     ano = (data_referencia or datetime.now()).year
-    tem_revisada = bool(caminho_decisoes) and Path(caminho_decisoes).exists()
+    tem_revisada = bool(caminho_decisoes) and (caminho_decisoes in FONTE_VIRTUAL or Path(caminho_decisoes).exists())
 
     try:
         automatico = processar_sentencas(caminho_andamentos, caminho_processos, data_referencia=data_referencia)

@@ -1,0 +1,12 @@
+# Nunca enviar para a Vercel: dados de clientes, segredos e arquivos locais
+.env
+.env.*
+data/
+*.xlsx
+*.xls
+*.db
+__pycache__/
+.claude/
+Dockerfile
+docker-compose.yml
+scripts/

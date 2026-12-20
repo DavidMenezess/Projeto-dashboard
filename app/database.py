@@ -17,9 +17,17 @@ from datetime import datetime, timezone
 from app.config import settings
 
 # echo=False -> não imprime cada SQL executado no log (deixe True só se for depurar)
+_URL = settings.url_banco_usuarios
+_E_POSTGRES = _URL.startswith("postgresql")
+
+# No Neon (Postgres), pool pequeno e "pre_ping": numa Vercel Function a conexão pode
+# ter sido encerrada pelo Neon (que "adormece" após 5 min parado) entre um acesso e outro.
 engine = create_engine(
-    settings.DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
+    _URL,
+    connect_args={"check_same_thread": False} if "sqlite" in _URL else {},
+    pool_pre_ping=True,
+    pool_size=1 if _E_POSTGRES else 5,
+    max_overflow=2 if _E_POSTGRES else 10,
     echo=False,
 )
 
@@ -47,6 +55,7 @@ class Usuario(Base):
                 "Estagiário", "Sócio") — só para exibição, não afeta permissões.
     """
     __tablename__ = "usuarios"
+    __table_args__ = {"schema": "painel"} if _E_POSTGRES else {}
 
     id = Column(Integer, primary_key=True, index=True)
     primeiro_nome = Column(String, nullable=False)
