@@ -21,3 +21,6 @@ pydantic-settings==2.6.0
 
 # --- Agendamento do job de sincronização (usado na próxima etapa) ---
 apscheduler==3.10.4
+
+# --- Banco Neon (Postgres) ---
+psycopg[binary]==3.2.3

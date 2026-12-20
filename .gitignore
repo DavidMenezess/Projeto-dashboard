@@ -15,3 +15,6 @@ venv/
 
 # Docker
 *.log
+
+# Exploração da API do ProJuris (contém dados de clientes)
+data/projuris_explorar/
