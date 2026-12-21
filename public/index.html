@@ -613,9 +613,10 @@ function atualizarManchetes() {
   try {
     const s = SENTENCAS || {}, cc = s.classificacao_counts || {};
     const fav = (cc['Favorável'] || 0) + (cc['Acordo'] || 0) + (cc['Parcial'] || 0);
+    const desf = cc['Desfavorável'] || 0;
     const novas = ((PROCESSOS && PROCESSOS.lista) || []).filter(p => p.ano_ajuizamento === (s.ano || anoSelecionado)).length;
-    escreverManchete('mancheteNovidades', `Em ${s.ano || anoSelecionado}: <b>${fmtNum(novas)}</b> novas ações, <b>${fmtNum(fav)}</b> decisões favoráveis ou acordos e <b>${fmtNum((ENCERRADOS && ENCERRADOS.total) || 0)}</b> processos encerrados`
-      + (cc['Revisar'] ? `<small>${fmtNum(cc['Revisar'])} desfecho(s) recente(s) aguardando revisão antes de divulgar.</small>` : ''));
+    escreverManchete('mancheteNovidades', `Em ${s.ano || anoSelecionado}: <b>${fmtNum(novas)}</b> novas ações, <b>${fmtNum(fav)}</b> decisões favoráveis ou acordos, <b>${fmtNum(desf)}</b> desfavoráveis e <b>${fmtNum((ENCERRADOS && ENCERRADOS.total) || 0)}</b> processos encerrados`
+      + `<small>${(fav + desf) ? `Das decisões já classificadas, ${fmtPct(fav, fav + desf)} foram favoráveis ou acordo (parciais contam como favoráveis). ` : ''}${cc['Revisar'] ? `${fmtNum(cc['Revisar'])} desfecho(s) aguardando revisão.` : ''}</small>`);
   } catch (e) { console.error(e); }
 }
 
@@ -3935,7 +3936,7 @@ async function aplicarTarefasPeriodoClientes() {
 
 <div class="tab-panel" id="painel-novidades">
 <h1 id="section-novidades" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg> Novidades do ano</h1>
-<div class="subtitle">Processos novos, desfechos favoráveis e processos encerrados de <span id="anoNovidadesTitulo"></span> até hoje</div>
+<div class="subtitle">Processos novos, sentenças e acordos (favoráveis e desfavoráveis) e processos encerrados de <span id="anoNovidadesTitulo"></span> até hoje</div>
 <div class="manchete" id="mancheteNovidades"></div>
 
 <div class="card full" style="margin-bottom:32px;">
@@ -3967,7 +3968,7 @@ async function aplicarTarefasPeriodoClientes() {
 </div>
 
 <div class="card full" style="margin-bottom:16px;">
-  <h2><span class="dot" style="background:var(--green)"></span>Sentenças e acordos favoráveis em <span id="anoSentencas"></span></h2>
+  <h2><span class="dot" style="background:var(--green)"></span>Sentenças e acordos em <span id="anoSentencas"></span> — favoráveis e desfavoráveis</h2>
   <div class="upload-info" id="infoSentencas"></div>
   <div class="kpi-grid" id="kpiGridSentencas"></div>
   <div class="subtitle" style="margin:4px 0 8px;">Decisões por mês</div>
@@ -4013,6 +4014,7 @@ const CLASSIFICACAO_BADGE_SENTENCAS = {
   'Favorável': '<span class="badge favoravel">Favorável</span>',
   'Parcial': '<span class="badge pendente">Parcial</span>',
   'Acordo': '<span class="badge acordo">Acordo</span>',
+  'Desfavorável': '<span class="badge atraso">Desfavorável</span>',
   'Revisar': '<span class="badge revisao">Revisar</span>',
 };
 
@@ -4079,16 +4081,13 @@ function renderizarNovidades() {
   // ===== Sentenças e acordos favoráveis (planilha de Andamentos, ver /api/sentencas) =====
   const dadosSentencas = SENTENCAS || { ano: anoSelecionado, total: 0, classificacao_counts: {}, lista: [] };
   document.getElementById('anoSentencas').textContent = dadosSentencas.ano || anoSelecionado;
-  document.getElementById('infoSentencas').innerHTML = dadosSentencas.fonte === 'lista_revisada'
-    ? `Decisões favoráveis lidas no texto completo das publicações do Projuris (lista revisada até <b>${esc(dadosSentencas.data_ultima_revisao) || '—'}</b>), mais os acordos homologados. ` +
-      `Desfechos detectados automaticamente depois dessa data aparecem como <b>“Revisar”</b> até a próxima revisão da lista (atualizada pela tela de Atualização → “Decisões favoráveis”).`
-    : `Desfechos de mérito e acordos extraídos automaticamente dos andamentos do Projuris, cruzados com o polo do cliente — ` +
-      `<b>“Parcial” e “Revisar” precisam de uma olhada antes de divulgar</b>. Para a lista completa, envie a planilha “Decisões favoráveis (lista revisada)” na tela de Atualização.`;
+  document.getElementById('infoSentencas').innerHTML =
+    `Desfechos de mérito e acordos lidos automaticamente nos andamentos do ProJuris e cruzados com o polo do cliente` +
+    (dadosSentencas.data_ultima_revisao ? ` (até <b>${esc(dadosSentencas.data_ultima_revisao)}</b> vale a lista que o escritório já tinha revisado)` : '') + `. ` +
+    `<b>“Revisar”</b> = não deu para saber sozinho se foi bom para o cliente (ex.: polo não identificado ou desistência) — confira antes de divulgar.`;
 
-  // "Desfavorável" não entra aqui de propósito — a aba é só sentenças/acordos
-  // favoráveis; a API já nem devolve esse valor (ver processar_sentencas).
-  const ORDEM_CLASSIFICACAO = ['Favorável', 'Parcial', 'Acordo', 'Revisar'];
-  const CLS_SENTENCAS = { 'Favorável': 'green', 'Parcial': 'amber', 'Acordo': 'accent', 'Revisar': 'gray' };
+  const ORDEM_CLASSIFICACAO = ['Favorável', 'Parcial', 'Acordo', 'Desfavorável', 'Revisar'];
+  const CLS_SENTENCAS = { 'Favorável': 'green', 'Parcial': 'amber', 'Acordo': 'accent', 'Desfavorável': 'red', 'Revisar': 'gray' };
   const kpisSentencas = ORDEM_CLASSIFICACAO
     .filter(c => dadosSentencas.classificacao_counts[c])
     .map(c => ({ label: c, value: dadosSentencas.classificacao_counts[c], cls: CLS_SENTENCAS[c] }));
@@ -4102,7 +4101,7 @@ function renderizarNovidades() {
 
   // Decisões por mês, empilhadas pela classificação (mesmas cores dos cartões acima).
   const anoDecisoes = dadosSentencas.ano || anoSelecionado;
-  const CORES_CLASSIFICACAO = { 'Favorável': COLORS.green, 'Parcial': COLORS.amber, 'Acordo': COLORS.serie, 'Revisar': COLORS.neutro };
+  const CORES_CLASSIFICACAO = { 'Favorável': COLORS.green, 'Parcial': COLORS.amber, 'Acordo': COLORS.serie, 'Desfavorável': COLORS.red, 'Revisar': COLORS.neutro };
   const decisoesPorMes = {};
   ORDEM_CLASSIFICACAO.forEach(c => { decisoesPorMes[c] = new Array(12).fill(0); });
   (dadosSentencas.lista || []).forEach(d => {
@@ -4378,37 +4377,6 @@ function renderizarNovidades() {
   <div id="progressoSincronizacao" style="font-size:13px; margin-top:12px;"></div>
   <div class="login-error" id="erroSincronizacao" style="margin-top:12px;"></div>
   <div class="upload-success" id="sucessoSincronizacao"></div>
-</div>
-
-<div class="card full" style="margin-bottom:16px;">
-  <h2><span class="dot" style="background:var(--accent)"></span>Lista revisada de decisões favoráveis</h2>
-
-  <div class="upload-info">
-    Processos, andamentos e tarefas não precisam mais de planilha. A única que continua manual é a
-    <b>lista revisada de decisões favoráveis</b> (aba Sentenças): envie a planilha completa e ela substitui a lista anterior.
-    Conferimos as colunas antes de aplicar — se faltar alguma, avisamos o motivo e <b>nada é alterado</b>.
-  </div>
-
-  <form id="formAtualizarPlanilha" style="display:grid; grid-template-columns:1fr 1fr auto; gap:12px; align-items:end;">
-    <div class="login-field" style="margin-bottom:0;">
-      <label for="tipoPlanilhaAtualizacao">Qual planilha você quer atualizar?</label>
-      <select id="tipoPlanilhaAtualizacao" style="width:100%;">
-        <option value="decisoes">Decisões favoráveis (lista revisada)</option>
-      </select>
-    </div>
-    <div class="login-field" style="margin-bottom:0;">
-      <label for="arquivoPlanilhaAtualizacao">Arquivo (.xlsx ou .xls)</label>
-      <div class="file-upload-field">
-        <input type="file" id="arquivoPlanilhaAtualizacao" accept=".xlsx,.xls" required class="file-input-oculto">
-        <label for="arquivoPlanilhaAtualizacao" class="file-upload-btn">Escolher arquivo</label>
-        <span class="file-upload-nome" id="nomeArquivoPlanilhaAtualizacao">Nenhum arquivo escolhido</span>
-      </div>
-    </div>
-    <button type="submit" class="login-btn" id="btnAtualizarPlanilha" style="margin-top:0;">Enviar planilha</button>
-  </form>
-
-  <div class="login-error" id="erroAtualizarPlanilha" style="margin-top:12px;"></div>
-  <div class="upload-success" id="sucessoAtualizarPlanilha"></div>
 </div>
 
 </div><!-- fim painel-atualizacao -->
@@ -6327,73 +6295,6 @@ document.getElementById('btnAtualizarAgora').addEventListener('click', async () 
     botao.disabled = false;
     botao.textContent = 'Atualizar agora';
     carregarStatusSincronizacao();
-  }
-});
-
-// ===== Seção "Atualização" — cliente envia a planilha mais recente para =====
-// ===== substituir uma das 3 planilhas oficiais direto pelo dashboard.   =====
-
-// O <input type="file"> real fica visualmente escondido (.file-input-oculto) — o
-// <label> estilizado é quem aparece como botão; isto só mantém o nome do arquivo
-// escolhido visível ao lado dele, já que o navegador não faz isso sozinho quando
-// o input não está com sua aparência nativa.
-document.getElementById('arquivoPlanilhaAtualizacao').addEventListener('change', (evento) => {
-  const arquivo = evento.target.files[0];
-  document.getElementById('nomeArquivoPlanilhaAtualizacao').textContent =
-    arquivo ? arquivo.name : 'Nenhum arquivo escolhido';
-});
-
-document.getElementById('formAtualizarPlanilha').addEventListener('submit', async (evento) => {
-  evento.preventDefault();
-  const botao = document.getElementById('btnAtualizarPlanilha');
-  const erroEl = document.getElementById('erroAtualizarPlanilha');
-  const sucessoEl = document.getElementById('sucessoAtualizarPlanilha');
-  erroEl.classList.remove('show');
-  sucessoEl.classList.remove('show');
-
-  const tipo = document.getElementById('tipoPlanilhaAtualizacao').value;
-  const inputArquivo = document.getElementById('arquivoPlanilhaAtualizacao');
-  const arquivo = inputArquivo.files[0];
-  if (!arquivo) {
-    erroEl.textContent = 'Escolha um arquivo antes de enviar.';
-    erroEl.classList.add('show');
-    return;
-  }
-
-  const formData = new FormData();
-  formData.append('tipo', tipo);
-  formData.append('arquivo', arquivo);
-
-  botao.disabled = true;
-  botao.textContent = 'Enviando...';
-
-  try {
-    // Não passa 'Content-Type' de propósito: o navegador define automaticamente
-    // o boundary correto do multipart/form-data quando o body é um FormData —
-    // definir esse header à mão quebraria o upload.
-    const resposta = await fetchComAuth('/api/atualizar-planilha', { method: 'POST', body: formData });
-
-    let mensagem = `"${resposta.nome_exibicao}" atualizada com sucesso — ${resposta.total_linhas.toLocaleString('pt-BR')} linha(s) processada(s).`;
-    if (resposta.colunas_extras_ignoradas && resposta.colunas_extras_ignoradas.length) {
-      mensagem += ` ${resposta.colunas_extras_ignoradas.length} coluna(s) a mais na planilha enviada foram ignoradas (não usadas pelo dashboard): ${resposta.colunas_extras_ignoradas.join(', ')}.`;
-    }
-    sucessoEl.textContent = mensagem;
-    sucessoEl.classList.add('show');
-    document.getElementById('formAtualizarPlanilha').reset();
-    // .reset() limpa o arquivo escolhido no input real, mas não dispara 'change' —
-    // sem esta linha, o nome do arquivo antigo continuaria aparecendo ao lado do botão.
-    document.getElementById('nomeArquivoPlanilhaAtualizacao').textContent = 'Nenhum arquivo escolhido';
-
-    // Recarrega todos os dados do dashboard na hora, pra já refletir a planilha nova
-    // sem precisar esperar a sincronização automática de 10 em 10 minutos no servidor —
-    // e volta pra esta mesma aba (em vez de "Produção", o padrão de um login normal).
-    await carregarDashboard('section-atualizacao');
-  } catch (erro) {
-    erroEl.textContent = erro.message || 'Não foi possível atualizar a planilha.';
-    erroEl.classList.add('show');
-  } finally {
-    botao.disabled = false;
-    botao.textContent = 'Enviar planilha';
   }
 });
 

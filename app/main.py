@@ -16,7 +16,7 @@ Rotas:
   GET  /api/sincronizacao                        -> quando cada etapa rodou pela última vez
   POST /api/sincronizar/{etapa}                  -> botão "Atualizar agora" (processos, tarefas, andamentos, calcular)
   GET  /api/cron/{etapa}                         -> chamado pelo cron da Vercel (protegido por CRON_SECRET)
-  POST /api/atualizar-planilha                   -> só a lista revisada de Decisões favoráveis (o resto é automático)
+  POST /api/atualizar-planilha                   -> desativada (410): tudo vem da API do ProJuris
   GET  /health
 
 Rodar localmente (na pasta do projeto):   uvicorn app.main:app --reload
@@ -537,41 +537,9 @@ def sincronizar_cron(etapa: str, request: Request):
 
 
 # ---------------------------------------------------------------------------
-# Lista revisada de Decisões favoráveis (única planilha que continua manual)
+# Envio de planilha — desativado (tudo vem da API do ProJuris)
 # ---------------------------------------------------------------------------
-@app.post("/api/atualizar-planilha", tags=["Dados"])
-async def atualizar_planilha(
-    tipo: str = Form(...),
-    arquivo: UploadFile = File(...),
-    usuario: Usuario = Depends(obter_usuario_autenticado),
-):
-    """
-    Desde a integração com a API do ProJuris, Processos, Andamentos e Tarefas
-    são atualizados sozinhos. Só a lista REVISADA de decisões favoráveis
-    (tipo "decisoes") continua sendo enviada em planilha: ela substitui o
-    conteúdo da tabela painel.decisoes_favoraveis e recalcula a aba Sentenças.
-    """
-    if tipo != "decisoes":
-        raise HTTPException(
-            status_code=410,
-            detail="Esta planilha não é mais necessária: os dados vêm direto da API do ProJuris. Use o botão \"Atualizar agora\".",
-        )
-    sufixo = Path(arquivo.filename or "").suffix or ".xlsx"
-    with tempfile.NamedTemporaryFile(suffix=sufixo, delete=False) as tmp:
-        shutil.copyfileobj(arquivo.file, tmp)
-        caminho = tmp.name
-    await arquivo.close()
-    try:
-        validacao = dp.validar_planilha_atualizacao("decisoes", caminho)
-        if not validacao["valido"]:
-            raise HTTPException(status_code=422, detail=validacao["motivo"])
-        linhas = fn.ler_planilha_decisoes(caminho)
-    finally:
-        os.unlink(caminho)
-    with _conectar() as con:
-        total = fn.substituir_decisoes(con, linhas, usuario.chave_login)
-        painel_calculo.recalcular(con, data_referencia=_data_referencia_configurada())
-    cache_memoria.invalidar()
-    logger.info("Lista de decisões favoráveis substituída por '%s' (%d linhas).", usuario.chave_login, total)
-    return {"sucesso": True, "tipo": tipo, "nome_exibicao": "Decisões favoráveis (lista revisada)", "total_linhas": total,
-            "colunas_extras_ignoradas": validacao.get("colunas_extras", [])}
+@app.post("/api/atualizar-planilha", include_in_schema=False)
+def atualizar_planilha():
+    """Desativada: todos os dados (inclusive decisões favoráveis) vêm da API do ProJuris."""
+    raise HTTPException(status_code=410, detail="O envio de planilhas foi desativado: os dados vêm direto do ProJuris. Use \"Atualizar agora\".")

@@ -1203,12 +1203,8 @@ def processar_sentencas(caminho_andamentos: str, caminho_processos: str, data_re
 
     lista.sort(key=lambda item: datetime.strptime(item["data"], "%d/%m/%Y"), reverse=True)
 
-    # Aba é "Sentenças e acordos favoráveis" — desfechos desfavoráveis ficam
-    # de fora da lista e da contagem exibida (a pedido do cliente do
-    # escritório). Continuam sendo classificados ali em cima normalmente,
-    # só não aparecem no resultado final.
-    lista = [item for item in lista if item["classificacao"] != "Desfavorável"]
-    contagem.pop("Desfavorável", None)
+    # Desfechos desfavoráveis também entram (antes ficavam de fora): a aba mostra
+    # o resultado completo do ano — favoráveis, desfavoráveis, parciais e acordos.
 
     return {
         "ano": ano,
@@ -1307,18 +1303,17 @@ def processar_decisoes(caminho_andamentos: str, caminho_processos: str, caminho_
     cnjs_revisados = {i["numero_cnj"] for i in revisadas if i["classificacao"] == "Acordo"}
     for item in automatico["lista"]:
         data_item = datetime.strptime(item["data"], "%d/%m/%Y")
-        if corte is not None and data_item <= corte:
+        # A lista revisada só tinha as favoráveis: desfavoráveis vêm sempre do detector automático.
+        if corte is not None and data_item <= corte and item["classificacao"] != "Desfavorável":
             continue
         if item["classificacao"] == "Acordo":
             if item.get("numero_cnj") not in cnjs_revisados:
                 lista.append({**item, "fonte": "Andamento do Projuris"})
         else:
-            lista.append({
-                **item,
-                "classificacao": "Revisar",
-                "resumo": f'{item["resumo"]} (detectado automaticamente depois da última revisão da lista — conferir antes de divulgar)',
-                "fonte": "Andamento do Projuris",
-            })
+            # Sem upload manual da lista revisada (os dados vêm só da API), o que veio depois
+            # dela fica com a classificação automática; "Revisar" só quando o detector não
+            # conseguiu decidir sozinho (polo não identificado, desistência etc.).
+            lista.append({**item, "fonte": "Andamento do Projuris"})
 
     lista.sort(key=lambda i: datetime.strptime(i["data"], "%d/%m/%Y"), reverse=True)
     return {
