@@ -17,6 +17,8 @@ menos uma camada de abstração — mais simples de entender e manter.
 """
 
 import re
+import threading
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 import bcrypt
@@ -26,7 +28,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import obter_sessao, Usuario
+from app.database import obter_sessao, SessionLocal, Usuario
 
 # Mantido só para o Swagger (/docs) saber onde fica o endpoint de login —
 # a rota em si não usa mais o formulário padrão OAuth2 (usuário/senha),
@@ -119,3 +121,52 @@ def exigir_administrador(usuario: Usuario = Depends(obter_usuario_autenticado)) 
             detail="Apenas administradores podem acessar este recurso.",
         )
     return usuario
+
+
+# ---------------------------------------------------------------------------
+# Checagem leve de login para as telas de dados
+# ---------------------------------------------------------------------------
+# Ao abrir o painel o navegador pede ~8 blocos de dados ao mesmo tempo. Ir ao banco
+# conferir o usuário em cada um deles (com pool pequeno no Neon) fazia os pedidos
+# esperarem uns pelos outros. Aqui a conferência fica guardada por 60 s; qualquer
+# alteração de usuário (bloqueio, troca de senha) limpa essa memória na hora.
+_LOGIN_VALIDO_POR = 60  # segundos
+_logins_ativos: dict[str, float] = {}
+_trava_logins = threading.Lock()
+
+
+def limpar_cache_login() -> None:
+    with _trava_logins:
+        _logins_ativos.clear()
+
+
+def exigir_login(token: str = Depends(esquema_oauth2)) -> str:
+    """Valida o token e se o usuário segue ativo; devolve a chave de login."""
+    erro_credenciais = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Não foi possível validar as credenciais. Faça login novamente.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+    except JWTError:
+        raise erro_credenciais
+    chave_login = payload.get("sub")
+    if not chave_login:
+        raise erro_credenciais
+
+    agora = time.monotonic()
+    with _trava_logins:
+        if _logins_ativos.get(chave_login, 0) > agora:
+            return chave_login
+
+    sessao = SessionLocal()
+    try:
+        usuario = sessao.query(Usuario.ativo).filter(Usuario.chave_login == chave_login).first()
+    finally:
+        sessao.close()
+    if usuario is None or usuario.ativo != 1:
+        raise erro_credenciais
+    with _trava_logins:
+        _logins_ativos[chave_login] = agora + _LOGIN_VALIDO_POR
+    return chave_login

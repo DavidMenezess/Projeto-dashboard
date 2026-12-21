@@ -31,7 +31,7 @@ from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Request, status, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -40,11 +40,13 @@ from app.database import criar_tabelas, obter_sessao, Usuario
 from app.auth import (
     verificar_senha, gerar_hash_senha, criar_token_acesso,
     obter_usuario_autenticado, exigir_administrador, gerar_chave_login,
+    exigir_login, limpar_cache_login,
 )
 from app.rate_limit import verificar_bloqueio, registrar_falha, registrar_sucesso
 from app import data_processor as dp
 from app import fonte_neon as fn
 from app import painel_calculo
+from app import cache_memoria
 from app.projuris import banco, sync
 from app.projuris.cliente import ClienteProjuris
 
@@ -257,6 +259,7 @@ def criar_usuario(
     )
     sessao.add(novo)
     sessao.commit()
+    limpar_cache_login()
 
     logger.info("Usuário '%s' criado por '%s'.", novo.chave_login, admin.chave_login)
     return {
@@ -347,6 +350,7 @@ def editar_usuario(
         usuario.senha_hash = gerar_hash_senha(dados.senha)
 
     sessao.commit()
+    limpar_cache_login()
     logger.info("Usuário '%s' editado por '%s'.", usuario.chave_login, admin.chave_login)
 
     return {
@@ -364,48 +368,64 @@ def editar_usuario(
 # Dados do painel — lidos prontos do cache (painel.cache_painel)
 # ---------------------------------------------------------------------------
 
-def _servir_cache(chave: str):
-    with _conectar() as con:
-        dados, gerado_em = painel_calculo.ler_cache(con, chave)
-    if dados is None:
+def _servir_cache(chave: str, request: Request):
+    """Entrega o JSON pronto da memória (já comprimido); 304 se o navegador já tem esta versão."""
+    item = cache_memoria.obter(chave)
+    if item is None:
         raise HTTPException(status_code=503, detail="Dados ainda não calculados. Clique em \"Atualizar agora\" ou aguarde a sincronização diária.")
-    return dados
+    cabecalhos = {"ETag": item["etag"], "Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
+    if request.headers.get("if-none-match") == item["etag"]:
+        return Response(status_code=304, headers=cabecalhos)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(item["gzip"], media_type="application/json", headers={**cabecalhos, "Content-Encoding": "gzip"})
+    return Response(cache_memoria.bruto(item), media_type="application/json", headers=cabecalhos)
+
+
+@app.get("/api/despertar", tags=["Dados"], include_in_schema=False)
+def despertar():
+    """Chamado quando a tela de login aparece: acorda o Neon (que dorme após 5 min parado)
+    e deixa os dados na memória enquanto a pessoa digita a senha. Não devolve dado nenhum."""
+    try:
+        cache_memoria.atualizar()
+    except Exception:  # noqa: BLE001
+        logger.warning("Não foi possível pré-carregar o painel.", exc_info=True)
+    return {"ok": True}
 
 
 @app.get("/api/tarefas", tags=["Dados"])
-def obter_dados_tarefas(usuario: Usuario = Depends(obter_usuario_autenticado)):
+def obter_dados_tarefas(request: Request, usuario: str = Depends(exigir_login)):
     """Produção por ano, tipos de tarefa, pendências e detalhamento. Requer login."""
-    return _servir_cache("tarefas")
+    return _servir_cache("tarefas", request)
 
 
 @app.get("/api/processos-parados", tags=["Dados"])
-def obter_dados_processos_parados(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("processos_parados")
+def obter_dados_processos_parados(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("processos_parados", request)
 
 
 @app.get("/api/processos", tags=["Dados"])
-def obter_dados_processos(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("processos")
+def obter_dados_processos(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("processos", request)
 
 
 @app.get("/api/sentencas", tags=["Dados"])
-def obter_dados_sentencas(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("sentencas")
+def obter_dados_sentencas(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("sentencas", request)
 
 
 @app.get("/api/processos-encerrados", tags=["Dados"])
-def obter_processos_encerrados(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("encerrados")
+def obter_processos_encerrados(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("encerrados", request)
 
 
 @app.get("/api/tarefas-remarcadas", tags=["Dados"])
-def obter_tarefas_remarcadas(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("remarcacoes")
+def obter_tarefas_remarcadas(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("remarcacoes", request)
 
 
 @app.get("/api/clientes", tags=["Dados"])
-def obter_dados_clientes(usuario: Usuario = Depends(obter_usuario_autenticado)):
-    return _servir_cache("clientes")
+def obter_dados_clientes(request: Request, usuario: str = Depends(exigir_login)):
+    return _servir_cache("clientes", request)
 
 
 def _validar_periodo(inicio: str, fim: str) -> tuple[datetime, datetime]:
@@ -419,13 +439,23 @@ def _validar_periodo(inicio: str, fim: str) -> tuple[datetime, datetime]:
     return data_inicio, data_fim
 
 
+_tarefas_carregadas_de = None  # gerado_em do cálculo cujas tarefas já estão na memória
+
+
 def _preparar_tarefas_do_neon():
+    """Os recortes por período leem as tarefas do Neon; só relê quando houve cálculo novo."""
+    global _tarefas_carregadas_de
+    item = cache_memoria.obter("tarefas")
+    versao = item["gerado_em"] if item else None
+    if versao is not None and versao == _tarefas_carregadas_de:
+        return
     with _conectar() as con:
         fn.carregar_tarefas_do_neon(con)
+    _tarefas_carregadas_de = versao
 
 
 @app.get("/api/tarefas/periodo", tags=["Dados"])
-def obter_dados_tarefas_periodo(inicio: str, fim: str, usuario: Usuario = Depends(obter_usuario_autenticado)):
+def obter_dados_tarefas_periodo(inicio: str, fim: str, usuario: str = Depends(exigir_login)):
     """Produção / tipos de tarefa / indicadores num período livre (modo Apresentação). Requer login."""
     data_inicio, data_fim = _validar_periodo(inicio, fim)
     _preparar_tarefas_do_neon()
@@ -433,7 +463,7 @@ def obter_dados_tarefas_periodo(inicio: str, fim: str, usuario: Usuario = Depend
 
 
 @app.get("/api/clientes/tarefas-periodo", tags=["Dados"])
-def obter_tarefas_por_cliente_periodo(inicio: str, fim: str, usuario: Usuario = Depends(obter_usuario_autenticado)):
+def obter_tarefas_por_cliente_periodo(inicio: str, fim: str, usuario: str = Depends(exigir_login)):
     """Tarefas concluídas por cliente num período livre. Requer login."""
     data_inicio, data_fim = _validar_periodo(inicio, fim)
     _preparar_tarefas_do_neon()
@@ -454,6 +484,7 @@ def _executar_etapa(etapa: str) -> dict:
             resultado = painel_calculo.recalcular(con, data_referencia=_data_referencia_configurada())
             banco.registrar_etapa(con, "calcular", not resultado["erros"], len(resultado["calculados"]),
                                   "; ".join(f"{k}: {v}" for k, v in resultado["erros"].items()) or None, inicio)
+        cache_memoria.invalidar()
         return {"etapa": "calcular", "ok": not resultado["erros"], **resultado}
     cliente = _cliente_projuris()
     if etapa == "processos":
@@ -466,7 +497,7 @@ def _executar_etapa(etapa: str) -> dict:
 
 
 @app.get("/api/sincronizacao", tags=["Sincronização"])
-def status_sincronizacao(usuario: Usuario = Depends(obter_usuario_autenticado)):
+def status_sincronizacao(usuario: str = Depends(exigir_login)):
     """Quando cada etapa rodou pela última vez — mostrado no painel ("Atualizado em ...")."""
     with _conectar() as con, con.cursor() as cur:
         cur.execute("SELECT etapa, iniciado_em, concluido_em, sucesso, registros, mensagem FROM painel.sincronizacao "
@@ -540,6 +571,7 @@ async def atualizar_planilha(
     with _conectar() as con:
         total = fn.substituir_decisoes(con, linhas, usuario.chave_login)
         painel_calculo.recalcular(con, data_referencia=_data_referencia_configurada())
+    cache_memoria.invalidar()
     logger.info("Lista de decisões favoráveis substituída por '%s' (%d linhas).", usuario.chave_login, total)
     return {"sucesso": True, "tipo": tipo, "nome_exibicao": "Decisões favoráveis (lista revisada)", "total_linhas": total,
             "colunas_extras_ignoradas": validacao.get("colunas_extras", [])}

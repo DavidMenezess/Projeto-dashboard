@@ -7,12 +7,14 @@ cair numa função "fria").
 
 Chamado ao fim de cada sincronização (cron diário e botão "Atualizar agora").
 """
+import gzip
 import json
 import logging
 from datetime import datetime, timezone
 
 from app import data_processor as dp
 from app import fonte_neon as fn
+from app import refino
 from app.projuris.mapeamento import FUSO_BRASILIA
 
 logger = logging.getLogger("dashboard-api")
@@ -37,7 +39,8 @@ def _remarcacoes(con) -> dict:
         detectado_local = detectado.astimezone(FUSO_BRASILIA) if hasattr(detectado, "astimezone") else detectado
         eventos.append({
             "identificador": ident, "tipo": tipo or "", "titulo": (titulo or "")[:70],
-            "responsavel": ", ".join(x.strip() for x in (resp or "").replace("|", ",").split(",") if x.strip()) or "Não atribuído",
+            # " | " separa as pessoas — o painel conta cada responsável separadamente
+            "responsavel": " | ".join(x.strip() for x in (resp or "").replace("|", ",").split(",") if x.strip()) or "Não atribuído",
             "processo": proc or "", "situacao": sit or "",
             "prevista_antes": br(pa), "prevista_depois": br(pd_), "fatal_antes": br(fa), "fatal_depois": br(fd),
             "fatal_mudou": bool(fatal_mudou), "dias": int(dias or 0),
@@ -63,7 +66,10 @@ def recalcular(con, data_referencia: datetime | None = None) -> dict:
         ("tarefas", lambda: dp.processar_tarefas(fn.FONTE_TAREFAS, data_referencia=data_referencia)),
         ("processos", lambda: dp.processar_processos(fn.FONTE_PROCESSOS)),
         ("processos_parados", lambda: dp.processar_processos_parados(fn.FONTE_PARADOS, data_referencia=data_referencia)),
-        ("clientes", lambda: dp.processar_clientes(fn.FONTE_TAREFAS, fn.FONTE_PARADOS, fn.FONTE_PROCESSOS)),
+        # Clientes: como na planilha antiga, só as tarefas do ano corrente (a fonte geral também
+        # traz o ano anterior e as já agendadas para o próximo).
+        ("clientes", lambda: dp.processar_clientes(fn.registrar_tarefas_do_ano(data_referencia), fn.FONTE_PARADOS,
+                                                   fn.FONTE_PROCESSOS)),
         ("sentencas", lambda: dp.processar_decisoes(fn.FONTE_ANDAMENTOS, fn.FONTE_PROCESSOS, fn.FONTE_DECISOES,
                                                     data_referencia=data_referencia)),
         ("encerrados", lambda: dp.processar_encerrados(fn.FONTE_ANDAMENTOS, fn.FONTE_PROCESSOS,
@@ -76,12 +82,20 @@ def recalcular(con, data_referencia: datetime | None = None) -> dict:
         except Exception as erro:  # noqa: BLE001
             logger.exception("Falha ao calcular %s", chave)
             erros[chave] = f"{type(erro).__name__}: {erro}"
+    try:
+        refino.refinar(resultados, refino.ler_processos_brutos(con),
+                       hoje=(data_referencia.date() if data_referencia else None))
+    except Exception as erro:  # noqa: BLE001 — sem o refino os números continuam corretos, só menos padronizados
+        logger.exception("Falha no refino dos dados")
+        erros["refino"] = f"{type(erro).__name__}: {erro}"
     with con.cursor() as cur:
         for chave, dados in resultados.items():
+            texto = json.dumps(dados, ensure_ascii=False, default=str)
+            # dados_gz: o mesmo JSON já comprimido (~10x menor) — é o que a API baixa e entrega.
             cur.execute(
-                "INSERT INTO painel.cache_painel (chave, dados, gerado_em) VALUES (%s, %s::jsonb, now()) "
-                "ON CONFLICT (chave) DO UPDATE SET dados = EXCLUDED.dados, gerado_em = now()",
-                (chave, json.dumps(dados, ensure_ascii=False, default=str)))
+                "INSERT INTO painel.cache_painel (chave, dados, dados_gz, gerado_em) VALUES (%s, %s::jsonb, %s, now()) "
+                "ON CONFLICT (chave) DO UPDATE SET dados = EXCLUDED.dados, dados_gz = EXCLUDED.dados_gz, gerado_em = now()",
+                (chave, texto, gzip.compress(texto.encode("utf-8"), compresslevel=6)))
     con.commit()
     return {"calculados": list(resultados), "erros": erros, "fontes": contagens,
             "gerado_em": datetime.now(timezone.utc).isoformat()}

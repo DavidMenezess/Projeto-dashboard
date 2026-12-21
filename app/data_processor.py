@@ -476,7 +476,7 @@ def _producao_do_ano(df: pd.DataFrame) -> dict:
     sitproc_counts = df["Situação do processo"].value_counts().to_dict()
 
     grupos = df["Grupos de trabalho"].dropna().astype(str).str.split("|").explode().str.strip()
-    grupo_counts = grupos.value_counts().head(8).to_dict()
+    grupo_counts = grupos.value_counts().to_dict()
 
     # Conta clientes distintos a partir de QUEM está marcado como cliente nas
     # partes do processo (ativas + passivas) — dá uma cobertura bem maior do
@@ -649,7 +649,7 @@ def _indicadores_do_ano(df: pd.DataFrame) -> dict:
 
     # --- Área do direito (a partir do "Assunto") ---
     area_direito = df["Assunto"].apply(_extrai_area_direito)
-    area_direito_counts = area_direito[area_direito != "Não informado"].value_counts().head(10).to_dict()
+    area_direito_counts = area_direito[area_direito != "Não informado"].value_counts().head(60).to_dict()
 
     # --- Quem mais cria tarefas, e o quanto disso é delegado ---
     criador_counts = df["Criada por"].dropna().value_counts().head(10).to_dict()
@@ -695,6 +695,7 @@ def _detalhamento_tarefas(df: pd.DataFrame) -> list[dict]:
             "situacao": _texto_seguro(row["Situação"]),
             "data_prevista": _texto_seguro(row["Data prevista"]),
             "data_conclusao": _texto_seguro(row["Data da conclusão"]),
+            "grupo": _texto_seguro(row.get("Grupos de trabalho")),
             "ano": int(row["ano"]) if pd.notna(row["ano"]) else None,
         })
     return linhas
@@ -744,14 +745,30 @@ def processar_processos_parados(caminho_arquivo: str, data_referencia: datetime 
     df["papeis"] = df["Envolvidos cliente"].apply(_extrai_papeis)
     df["polo"] = df["papeis"].apply(_classifica_polo)
 
-    df_parados = df[df["dias_parado"] >= 90].copy()
+    # Sem nenhum andamento registrado também conta (antes ficava de fora de tudo).
+    df_parados = df[(df["dias_parado"] >= 90) | df["dias_parado"].isna()].copy()
     df_recentes = df_parados[df_parados["dias_parado"] <= 120].copy()
     df_cronicos = df_parados[df_parados["dias_parado"] > 120].copy()
 
+    def _faixa(dias):
+        if pd.isna(dias):
+            return "Sem andamento registrado"
+        if dias <= 120:
+            return "90 a 120 dias"
+        if dias <= 365:
+            return "4 a 12 meses"
+        return "Mais de 1 ano"
+    df_parados["faixa"] = df_parados["dias_parado"].apply(_faixa)
+    ordem = ["90 a 120 dias", "4 a 12 meses", "Mais de 1 ano", "Sem andamento registrado"]
+    contagem = df_parados["faixa"].value_counts().to_dict()
+
+    resumo = lambda d: {"total": int(len(d))}  # noqa: E731 — as listas completas ficam só em "todos"
     return {
         "atualizado_em": hoje.strftime("%d/%m/%Y"),
-        "recentes": _construir_bloco_parados(df_recentes),
-        "cronicos": _construir_bloco_parados(df_cronicos),
+        "faixas": {f: int(contagem.get(f, 0)) for f in ordem},
+        "todos": _construir_bloco_parados(df_parados),
+        "recentes": resumo(df_recentes),
+        "cronicos": resumo(df_cronicos),
     }
 
 
@@ -779,6 +796,8 @@ def _construir_bloco_parados(df: pd.DataFrame) -> dict:
     for _, row in df.iterrows():
         lista.append({
             "processo": _texto_seguro(row["Numero processo"]),
+            "identificador": _texto_seguro(row.get("Identificador do processo")),
+            "faixa": row.get("faixa"),
             "assunto": _texto_seguro(row["Assunto"], tamanho_max=80),
             "orgao": _texto_seguro(row["Orgão"]),
             "area": _texto_seguro(row["Área"]),

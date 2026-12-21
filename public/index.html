@@ -76,9 +76,9 @@ function trocarAba(idSecao){
 
   window.scrollTo(0, 0);
 
-  // Força o Chart.js a recalcular o tamanho dos gráficos da aba que acabou de aparecer
-  // (ele escuta o evento "resize" da janela para saber quando redesenhar).
-  window.dispatchEvent(new Event('resize'));
+  // Só os gráficos da aba que apareceu são ajustados e animados (antes o evento
+  // "resize" da janela fazia os ~36 gráficos do painel inteiro se redesenharem).
+  animarGraficosDo(painelAlvo);
 }
 
 // ===== Paginação genérica de tabelas =====
@@ -128,6 +128,12 @@ function makePaginatedTable(tbodyId, rowRenderFn, pageSize){
 Chart.defaults.color = '#a8a29e'; // tema novo (antes: '#9c9dab')
 Chart.defaults.font.family = "'Segoe UI', Arial, sans-serif";
 Chart.defaults.font.size = 11.5;
+Chart.defaults.locale = 'pt-BR'; // eixos com 1.000 em vez de 1,000
+// Animação de entrada só nos gráficos da aba que está aparecendo (ver criarGrafico e
+// trocarAba): antes os ~36 gráficos do painel animavam juntos e a tela engasgava.
+Chart.defaults.animation.duration = 800;
+Chart.defaults.animation.easing = 'easeOutQuart';
+let ANIMAR_GRAFICOS_AO_CRIAR = true;
 
 // Tema novo (preto e amarelo) — cores anteriores: green:'#7fa876', amber:'#d9a441', red:'#c97b5f', accent:'#d4af37',
 // purple:'#9b8aa6', teal:'#6f93a6', gray:'#7d7f8c', pink:'#c98b8b'
@@ -169,6 +175,32 @@ function setBarHeightScroll(canvasId, count, perItem, minH, maxVisivel){
   const alturaVisivel = Math.min(alturaTotal, Math.max(minH, maxVisivel * perItem + 20));
   if (inner) inner.style.height = alturaTotal + 'px';
   if (outer) outer.style.height = alturaVisivel + 'px';
+  const janela = document.getElementById(canvasId + 'Janela');
+  if (janela) janela.style.height = alturaVisivel + 'px';
+  return { alturaVisivel, itensVisiveis: Math.min(count, Math.max(1, Math.floor((alturaVisivel - 20) / perItem))) };
+}
+
+/* Liga a rolagem da área ao recorte de barras mostrado pelo gráfico (eixo de categorias
+   com min/max = índices). O eixo de valores fica fixo para as barras serem comparáveis. */
+function ligarRolagemVirtual(canvasId, perItem, itensVisiveis, total) {
+  const outer = document.getElementById(canvasId + 'Wrap');
+  if (!outer) return;
+  outer.scrollTop = 0;
+  let pendente = false;
+  outer.onscroll = () => {
+    if (pendente) return;
+    pendente = true;
+    requestAnimationFrame(() => {
+      pendente = false;
+      const g = Chart.getChart(canvasId);
+      if (!g) return;
+      const inicio = Math.max(0, Math.min(total - itensVisiveis, Math.round(outer.scrollTop / perItem)));
+      if (g.options.scales.y.min === inicio) return;
+      g.options.scales.y.min = inicio;
+      g.options.scales.y.max = inicio + itensVisiveis - 1;
+      g.update('none');
+    });
+  };
 }
 
 // Paleta cíclica usada quando uma lista de progresso não tem cor semântica própria
@@ -188,18 +220,21 @@ const PALETA_CICLICA = ['serie'];
 function renderizarListaProgresso(containerId, dados, coresPorRotulo) {
   const container = document.getElementById(containerId);
   if (!container) return;
-  const rotulos = Object.keys(dados);
+  const rotulos = Object.keys(dados).sort((a, b) => {
+    const na = /^n[ãa]o informad/i.test(a), nb = /^n[ãa]o informad/i.test(b);
+    return na !== nb ? (na ? 1 : -1) : dados[b] - dados[a];
+  });
   const total = rotulos.reduce((soma, r) => soma + dados[r], 0);
 
   container.innerHTML = rotulos.map((rotulo, i) => {
     const valor = dados[rotulo];
-    const pct = total ? Math.round((valor / total) * 100) : 0;
+    const pct = total ? Math.max(valor ? 1 : 0, Math.round((valor / total) * 100)) : 0;
     const cor = (coresPorRotulo && coresPorRotulo[rotulo]) || COLORS[PALETA_CICLICA[i % PALETA_CICLICA.length]];
     return `
       <div class="progress-row">
         <div class="progress-row-top">
           <span class="label"><span class="dot-sm" style="background:${cor}"></span>${rotulo}</span>
-          <span class="value">${valor.toLocaleString('pt-BR')} · ${pct}%</span>
+          <span class="value">${valor.toLocaleString('pt-BR')} · ${fmtPct(valor, total)}</span>
         </div>
         <div class="progress-track"><div class="progress-fill" data-largura="${pct}" style="background:${cor};"></div></div>
       </div>
@@ -245,18 +280,473 @@ function dividirNomeCompleto(nomeCompleto) {
   };
 }
 
-/**
- * Cria um gráfico Chart.js num canvas, destruindo antes qualquer gráfico
- * que já estivesse ali. Necessário porque, com o seletor de ano, os
- * gráficos de "Produção" e "Tipo de Tarefa" agora podem ser redesenhados
- * várias vezes na mesma sessão (ao trocar de ano) — sem isso, o Chart.js
- * recusa desenhar de novo no mesmo canvas ("canvas is already in use").
- */
+/* ===================================================================
+ * Gráficos — camada comum (todos os gráficos passam por criarGrafico)
+ *  1) Barras horizontais em ordem do MAIOR para o menor
+ *  2) Valor escrito na ponta de cada barra (e o total na ponta das empilhadas,
+ *     com o valor de cada parte dentro dela quando couber)
+ *  3) Rosca: valor e % na legenda + total no centro
+ *  4) Clique em qualquer barra/fatia abre o detalhe (números + lista dos itens)
+ * =================================================================== */
+const ROTULOS_MESES = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+const DETALHES_GRAFICOS = {};       // canvasId -> função(rotulo, serie) => {colunas, linhas}
+const FORMATO_NUMERO = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 }); // criado uma vez: toLocaleString recria o formatador a cada número
+const fmtNum = (v) => FORMATO_NUMERO.format(Number(v || 0));
+/** Percentual para exibir: nunca mostra "0%" para algo que existe (vira "<1%"). */
+function fmtPct(valor, total) {
+  if (!total || !valor) return '0%';
+  const p = valor / total * 100;
+  return p < 1 ? '<1%' : Math.round(p) + '%';
+}
+/** "2026-08-24" -> "24/08/2026" (o resto do painel usa data no formato brasileiro). */
+function dataBR(texto) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(texto || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (texto || '');
+}
+/** "TJ-MA - Tribunal De Justiça Do Maranhão - Maranhão/São Luís" -> "TJMA · São Luís". */
+function orgaoCurto(orgao) {
+  const texto = String(orgao || '').trim();
+  const partes = texto.split(' - ').map(x => x.trim()).filter(Boolean);
+  if (partes.length < 2 || !/^[A-Za-z0-9-]{2,9}$/.test(partes[0])) return texto;
+  const sigla = partes[0].replace(/-/g, '').toUpperCase();
+  const ultima = partes[partes.length - 1];
+  const cidade = ultima.includes('/') ? ultima.split('/').pop().trim() : '';
+  const meio = partes.slice(1, cidade ? -1 : undefined).join(' - ');
+  const generico = /tribunal|^trt d|^trf d|se[çc][ãa]o judici[áa]ria|f[óo]rum da comarca|regi[ãa]o$/i;
+  const detalhe = (!meio || generico.test(meio) || (cidade && meio.toLowerCase() === cidade.toLowerCase())) ? '' : meio;
+  return [sigla, detalhe, cidade].filter(Boolean).join(' · ');
+}
+/** Família do tipo de tarefa ("Manifestação (15 dias)" -> "Manifestação"), calculada no servidor. */
+let FAMILIA_TIPO = {};
+const familiaTipo = (t) => FAMILIA_TIPO[t] || String(t || '').trim();
+/** Grupos de trabalho do ProJuris aparecem como se fossem "responsáveis" — separa das pessoas. */
+let GRUPOS_TRABALHO = new Set();
+const ehGrupoTrabalho = (nome) => GRUPOS_TRABALHO.has(String(nome || '').trim())
+  || /^(mensalistas|vari[áa]veis|setor |directusmed$|trabalhista$|penal$|c[íi]vel$|tribut[áa]rio$|fam[íi]lia$)/i.test(String(nome || '').trim());
+
+function corTextoSobre(cor) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(cor || '').trim());
+  if (!m) return '#0b0b0b';
+  const n = parseInt(m[1], 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#0b0b0b' : '#ffffff';
+}
+
+function ordenarCategoriasDesc(config) {
+  const o = config.options || {}, d = config.data;
+  if (config.manterOrdem || o.indexAxis !== 'y' || !d || !Array.isArray(d.labels) || d.labels.length < 2) return;
+  if (d.labels.every(l => ROTULOS_MESES.includes(String(l)))) return;
+  const n = d.labels.length;
+  const tot = Array.from({ length: n }, (_, i) => d.datasets.reduce((s, ds) => s + (Number(ds.data[i]) || 0), 0));
+  const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => tot[b] - tot[a]);
+  // "Não informado" sempre por último — não é uma categoria de verdade
+  const fim = idx.filter(i => /^n[ãa]o informad/i.test(String(d.labels[i])));
+  const ordem = idx.filter(i => !fim.includes(i)).concat(fim);
+  d.labels = ordem.map(i => d.labels[i]);
+  d.datasets.forEach(ds => {
+    ds.data = ordem.map(i => ds.data[i]);
+    ['backgroundColor', 'borderColor'].forEach(k => { if (Array.isArray(ds[k])) ds[k] = ordem.map(i => ds[k][i]); });
+  });
+}
+
+const pluginRotulosValores = {
+  id: 'rotulosValores',
+  afterDatasetsDraw(chart) {
+    if (chart.options.plugins && chart.options.plugins.rotulosValores === false) return;
+    if (['doughnut', 'pie'].includes(chart.config.type)) return;
+    const metas = chart.getSortedVisibleDatasetMetas().filter(m => m.type === 'bar');
+    if (!metas.length) return;
+    const horizontal = chart.options.indexAxis === 'y';
+    const sc = chart.options.scales || {};
+    const empilhado = metas.length > 1 && !!((sc.x && sc.x.stacked) || (sc.y && sc.y.stacked));
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.font = '700 12px "Segoe UI", Arial, sans-serif';
+    ctx.textBaseline = 'middle';
+    const n = (chart.data.labels || []).length;
+    const ca = chart.chartArea;
+    const dentro = (el) => horizontal ? (el.y >= ca.top - 1 && el.y <= ca.bottom + 1) : (el.x >= ca.left - 1 && el.x <= ca.right + 1);
+    const cfgBruta = chart.config._config || {};
+    const totalGeral = cfgBruta.mostrarPct ? (chart.data.datasets[0].data || []).reduce((a, v) => a + (Number(v) || 0), 0) : 0;
+    const fimBarra = (el, txt) => {
+      // Barra ainda "zerada" (esperando a rolagem chegar para animar): sem número solto.
+      if (el.base != null && Math.abs((horizontal ? el.x : el.y) - el.base) < 1.5) return;
+      if (cfgBruta.mostrarPct) txt = txt + ' · ' + fmtPct(Number(String(txt).replace(/\./g, '').replace(',', '.')), totalGeral);
+      ctx.fillStyle = '#ffffff';
+      if (horizontal) { ctx.textAlign = 'left'; ctx.fillText(txt, el.x + 6, el.y); }
+      else { ctx.textAlign = 'center'; ctx.fillText(txt, el.x, el.y - 9); }
+    };
+    for (let i = 0; i < n; i++) {
+      if (empilhado) {
+        let total = 0, ponta = null;
+        metas.forEach(m => {
+          const v = Number(chart.data.datasets[m.index].data[i]) || 0;
+          const el = m.data[i];
+          if (!v || !el || !dentro(el)) return;
+          total += v;
+          ponta = (!ponta || (horizontal ? el.x > ponta.x : el.y < ponta.y)) ? el : ponta;
+          const p = el.getProps(['x', 'y', 'base', 'width', 'height']);
+          const comprimento = horizontal ? Math.abs(p.x - p.base) : Math.abs(p.base - p.y);
+          const espessura = horizontal ? p.height : p.width;
+          const txt = fmtNum(v);
+          if (comprimento > ctx.measureText(txt).width + 12 && espessura >= 14) {
+            // Número dentro da barra: branco e em negrito, com um contorno escuro fino
+            // para continuar legível também sobre as cores claras (verde, dourado).
+            const cx = horizontal ? (p.x + p.base) / 2 : p.x, cy = horizontal ? p.y : (p.y + p.base) / 2;
+            ctx.save();
+            ctx.font = '700 12px "Segoe UI", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.lineJoin = 'round'; ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,.55)';
+            ctx.strokeText(txt, cx, cy);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(txt, cx, cy);
+            ctx.restore();
+          }
+        });
+        if (ponta && total) fimBarra(ponta, fmtNum(total));
+      } else {
+        metas.forEach(m => {
+          const v = Number(chart.data.datasets[m.index].data[i]) || 0;
+          const el = m.data[i];
+          if (v && el && dentro(el)) fimBarra(el, fmtNum(v));
+        });
+      }
+    }
+    ctx.restore();
+  },
+};
+
+const pluginTotalCentro = {
+  id: 'totalCentro',
+  afterDatasetsDraw(chart) {
+    if (!['doughnut', 'pie'].includes(chart.config.type)) return;
+    const meta = chart.getDatasetMeta(0);
+    if (!meta || !meta.data.length) return;
+    const total = (chart.data.datasets[0].data || []).reduce((s, v) => s + (Number(v) || 0), 0);
+    const { x, y } = meta.data[0];
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f5f5f4'; ctx.font = '700 22px "Segoe UI", Arial, sans-serif';
+    ctx.fillText(fmtNum(total), x, y - 7);
+    ctx.fillStyle = '#a8a29e'; ctx.font = '500 11px "Segoe UI", Arial, sans-serif';
+    ctx.fillText('total', x, y + 13);
+    ctx.restore();
+  },
+};
+
+function legendaComValores(chart) {
+  const ds = chart.data.datasets[0] || { data: [] };
+  const total = ds.data.reduce((s, v) => s + (Number(v) || 0), 0);
+  const cores = Array.isArray(ds.backgroundColor) ? ds.backgroundColor : [];
+  return chart.data.labels.map((rotulo, i) => {
+    const v = Number(ds.data[i]) || 0;
+    return {
+      text: `${rotulo}: ${fmtNum(v)} (${total ? Math.round(v / total * 100) : 0}%)`,
+      fillStyle: cores[i] || ds.backgroundColor, strokeStyle: 'transparent', lineWidth: 0,
+      hidden: !chart.getDataVisibility(i), index: i, fontColor: '#d6d3d1',
+    };
+  });
+}
+
+// Cópia profunda das opções (mantendo funções): vários gráficos reaproveitam o mesmo
+// objeto de opções — sem a cópia, o clique de um gráfico sobrescrevia o do outro.
+function copiarOpcoes(v) {
+  if (Array.isArray(v)) return v.map(copiarOpcoes);
+  if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+    const c = {}; Object.keys(v).forEach(k => { c[k] = copiarOpcoes(v[k]); }); return c;
+  }
+  return v;
+}
+
 function criarGrafico(canvasId, config) {
   const existente = Chart.getChart(canvasId);
   if (existente) existente.destroy();
-  return new Chart(document.getElementById(canvasId), config);
+  ordenarCategoriasDesc(config);
+  const o = config.options = copiarOpcoes(config.options || {});
+  o.plugins = o.plugins || {};
+  const horizontal = o.indexAxis === 'y';
+  const ehRosca = ['doughnut', 'pie'].includes(config.type);
+  // espaço para os números na ponta das barras
+  if (!ehRosca) {
+    o.layout = o.layout || {};
+    o.layout.padding = Object.assign({ top: horizontal ? 0 : 18, right: horizontal ? 46 : 8 }, o.layout.padding || {});
+  } else {
+    o.plugins.legend = o.plugins.legend || {};
+    o.plugins.legend.labels = Object.assign({ generateLabels: legendaComValores, boxWidth: 12, padding: 12 }, o.plugins.legend.labels || {});
+  }
+  if (horizontal) {
+    o.scales = o.scales || {}; o.scales.y = o.scales.y || {}; o.scales.y.ticks = o.scales.y.ticks || {};
+    if (!o.scales.y.ticks.callback) o.scales.y.ticks.callback = function (v) {
+      const t = String(this.getLabelForValue(v)); return t.length > 38 ? t.slice(0, 36).trim() + '…' : t; };
+  }
+  o.onClick = (evt, elementos, chart) => { if (elementos.length) abrirDetalheGrafico(chart, elementos[0], canvasId); };
+  o.onHover = (evt, elementos) => { if (evt.native && evt.native.target) evt.native.target.style.cursor = elementos.length ? 'pointer' : 'default'; };
+  config.plugins = (config.plugins || []).concat([pluginRotulosValores, pluginTotalCentro]);
+  const canvas = document.getElementById(canvasId);
+  // Gráfico "pesado" (ex.: Tipos de tarefa com ~300 barras numa tela de ~9.000 px de
+  // altura): redesenhá-lo a cada quadro de animação travava a aba Produção. Ele não
+  // anima por dentro; entra com um deslize suave do próprio quadro (ver entradaSuave).
+  const yCfg = (o.scales && o.scales.y) || {};
+  const barrasVisiveis = (typeof yCfg.max === 'number') ? (yCfg.max - (yCfg.min || 0) + 1) : (config.data.labels || []).length;
+  const totalBarras = barrasVisiveis * Math.max(1, (config.data.datasets || []).length);
+  const pesado = !ehRosca && totalBarras > 60;
+  if (pesado) {
+    o.animation = false;
+    o.transitions = { active: { animation: { duration: 0 } } };
+    o.plugins.tooltip = Object.assign({}, o.plugins.tooltip || {}, { animation: false });
+  }
+  // Gráfico de aba escondida (ou durante o carregamento) nasce pronto, sem animar;
+  // ele anima quando a aba dele for aberta.
+  const animarAgora = ANIMAR_GRAFICOS_AO_CRIAR && canvas.offsetParent !== null;
+  if (!animarAgora && !pesado) o.animation = false;
+  const grafico = new Chart(canvas, config);
+  grafico.$pesado = pesado;
+  if (pesado && animarAgora) entradaSuave(grafico);
+  // Volta à animação padrão (vale a partir do próximo update, ao abrir a aba).
+  if (!animarAgora && !pesado) delete grafico.config.options.animation;
+  return grafico;
 }
+
+/** Barras horizontais com "número · %" — mais fáceis de comparar do que fatias de rosca. */
+function graficoCategorias(canvasId, contagens, cores, ordemFixa) {
+  const rotulos = (ordemFixa || Object.keys(contagens)).filter(k => contagens[k]);
+  setBarHeight(canvasId, rotulos.length, 34, 120);
+  return criarGrafico(canvasId, {
+    type: 'bar', mostrarPct: true, manterOrdem: !!ordemFixa,
+    data: { labels: rotulos, datasets: [{ data: rotulos.map(k => contagens[k]), backgroundColor: rotulos.map(k => (cores && cores[k]) || COLORS.serie), borderRadius: 5, maxBarThickness: 26 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, layout: { padding: { right: 86 } },
+      plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade }, beginAtZero: true }, y: { grid: { display: false } } } },
+  });
+}
+const CORES_POLO = { 'Polo Ativo (Autor)': '#eab308', 'Polo Passivo (Réu)': '#a8a29e', 'Misto': '#78716c', 'Não identificado': '#57534e' };
+const ORDEM_POLO = ['Polo Ativo (Autor)', 'Polo Passivo (Réu)', 'Misto', 'Não identificado'];
+
+/** Entrada de gráfico pesado: o navegador só desliza/esmaece o quadro pronto (barato). */
+function entradaSuave(g) {
+  if (g.canvas.animate) g.canvas.animate(
+    [{ opacity: 0, transform: 'translateX(-14px)' }, { opacity: 1, transform: 'none' }],
+    { duration: 600, easing: 'cubic-bezier(.16,1,.3,1)' });
+}
+
+/* Animação ao abrir a aba: os gráficos que já estão na tela crescem na hora; os que
+   estão mais abaixo esperam "zerados" e crescem quando a rolagem chega neles.
+   Tudo acontece ANTES do primeiro desenho da aba — antes o painel aparecia pronto,
+   os gráficos sumiam e só então cresciam (parecia atraso). */
+const observadorEntradaGraficos = ('IntersectionObserver' in window) ? new IntersectionObserver(entradas => {
+  entradas.forEach(e => {
+    if (!e.isIntersecting) return;
+    observadorEntradaGraficos.unobserve(e.target);
+    const g = Chart.getChart(e.target);
+    if (g) { if (g.$pesado) entradaSuave(g); else g.update(); }
+  });
+}, { threshold: 0.2 }) : null;
+
+function animarGraficosDo(painel) {
+  if (!painel || !window.Chart) return;
+  const alturaTela = window.innerHeight;
+  Object.values(Chart.instances).forEach(g => {
+    if (observadorEntradaGraficos) observadorEntradaGraficos.unobserve(g.canvas);
+    if (!painel.contains(g.canvas)) return;
+    g.resize();                       // só redesenha se o tamanho mudou
+    const r = g.canvas.getBoundingClientRect();
+    const naTela = !observadorEntradaGraficos || (r.bottom > 0 && r.top < alturaTela);
+    if (g.$pesado) { if (naTela) entradaSuave(g); else observadorEntradaGraficos.observe(g.canvas); return; }
+    g.reset();                        // volta as barras para a base
+    if (naTela) g.update();
+    else { g.render(); observadorEntradaGraficos.observe(g.canvas); }
+  });
+}
+
+
+/* ===== Manchetes: a conclusão principal de cada aba numa frase ===== */
+const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+const topo = (obj) => Object.entries(obj || {}).filter(([k]) => !/^n[ãa]o (informad|atribu|identific)/i.test(k)).sort((a, b) => b[1] - a[1])[0] || ['—', 0];
+function escreverManchete(id, html) { const el = document.getElementById(id); if (el) { el.innerHTML = html; el.style.display = html ? '' : 'none'; } }
+function atualizarManchetes() {
+  try {
+    const sit = (DATA && DATA.situacao_counts) || {};
+    const total = (DATA && DATA.total) || 0, concl = sit['Concluída com sucesso'] || 0;
+    const respTop = Object.entries((DATA && DATA.resp_situacao) || {}).map(([n, v]) => [n, v.concluidas || 0]).sort((a, b) => b[1] - a[1])[0];
+    escreverManchete('mancheteProducao', total ? `<b>${fmtNum(concl)}</b> de ${fmtNum(total)} tarefas de ${anoSelecionado} concluídas com sucesso (<b>${pct(concl, total)}%</b>)`
+      + (DATA.total_atrasadas ? ` · <b>${fmtNum(DATA.total_atrasadas)}</b> prazos vencidos em aberto` : ' · nenhum prazo vencido em aberto')
+      + (respTop ? `<small>Quem mais concluiu: ${esc(respTop[0])} (${fmtNum(respTop[1])}). Clique em qualquer barra para ver a lista de tarefas.</small>` : '') : '');
+  } catch (e) { console.error(e); }
+  try {
+    const lista = (PROCESSOS && PROCESSOS.lista) || [];
+    const ativos = (PROCESSOS.situacao_counts || {})['Ativo'] || 0;
+    const pol = PROCESSOS.polo_counts || {};
+    const idt = PROCESSOS.polo_identificados || ((PROCESSOS.total || 0) - (pol['Não identificado'] || 0));
+    const pctAut = PROCESSOS.pct_autor_identificados != null ? PROCESSOS.pct_autor_identificados : pct(pol['Polo Ativo (Autor)'] || 0, idt);
+    const mov = PROCESSOS.faixa_movimento_ativos || {};
+    const [uf, nUf] = topo(PROCESSOS.estado_counts);
+    const cidades = {}; lista.forEach(p => { if (p.cidade) cidades[p.cidade] = (cidades[p.cidade] || 0) + 1; });
+    const [cid, nCid] = topo(cidades);
+    escreverManchete('mancheteProcessos', lista.length ? `<b>${fmtNum(ativos)}</b> processos ativos de ${fmtNum(PROCESSOS.total || lista.length)} · cliente como autor em <b>${pctAut}%</b> dos que têm polo identificado`
+      + `<small>${mov['Mais de 1 ano'] ? `${fmtNum(mov['Mais de 1 ano'])} dos ativos estão há mais de 1 ano sem andamento (vale revisar se já terminaram). ` : ''}${esc(uf)} concentra ${pct(nUf, lista.length)}% dos processos${nCid ? `; a cidade com mais processos é ${esc(cid)} (${fmtNum(nCid)})` : ''}.</small>` : '');
+  } catch (e) { console.error(e); }
+  try {
+    const r = (STALLED && STALLED.recentes) || {}, f = (STALLED && STALLED.faixas) || {};
+    const autor = (r.polo_counts || {})['Polo Ativo (Autor)'] || 0;
+    const pessoas = Object.fromEntries(Object.entries(r.resp_counts || {}).filter(([n]) => !ehGrupoTrabalho(n)));
+    const [resp, nResp] = topo(pessoas);
+    escreverManchete('mancheteParados', `<b>${fmtNum(r.total || 0)}</b> processos acabaram de cruzar 90 dias sem movimentação`
+      + (autor ? ` · <b>${fmtNum(autor)}</b> deles com o cliente como autor (prioridade)` : '')
+      + `<small>Além desses: ${fmtNum(f['4 a 12 meses'] || 0)} parados de 4 a 12 meses, ${fmtNum(f['Mais de 1 ano'] || 0)} há mais de 1 ano (muitos provavelmente já terminaram) e ${fmtNum(f['Sem andamento registrado'] || 0)} sem nenhum andamento registrado.${nResp ? ` Mais processos recém-parados com: ${esc(resp)} (${fmtNum(nResp)}).` : ''}</small>`);
+  } catch (e) { console.error(e); }
+  try {
+    const lista = (CLIENTES && CLIENTES.lista) || [];
+    const maior = lista.slice().sort((a, b) => (b.total_processos || 0) - (a.total_processos || 0))[0];
+    const comParado = lista.filter(x => x.total_processos_parados > 0).length;
+    escreverManchete('mancheteClientes', lista.length ? `<b>${fmtNum(lista.length)}</b> clientes com processos ou tarefas · <b>${fmtNum(comParado)}</b> com algum processo parado há 90+ dias`
+      + (maior ? `<small>Maior carteira: ${esc(maior.nome)} — ${fmtNum(maior.total_processos)} processos.</small>` : '') : '');
+  } catch (e) { console.error(e); }
+  try {
+    const I = INDICADORES || {}, pol = I.polo_counts || {};
+    const idt = ['Polo Ativo (Autor)', 'Polo Passivo (Réu)', 'Misto'].reduce((t, k) => t + (pol[k] || 0), 0);
+    const deleg = (I.autoatribuidas || 0) + (I.delegadas || 0);
+    escreverManchete('mancheteIndicadores', I.ciclo_medio_geral != null
+      ? `Uma tarefa leva em média <b>${fmtNum(I.ciclo_medio_geral)} dias</b> entre ser criada e concluída`
+        + (deleg ? ` · <b>${fmtPct(I.delegadas || 0, deleg)}</b> são delegadas para outra pessoa` : '')
+        + (idt ? `<small>Em ${fmtPct(pol['Polo Ativo (Autor)'] || 0, idt)} das tarefas com polo identificado o cliente é autor.</small>` : '')
+      : '');
+  } catch (e) { console.error(e); }
+  try {
+    const s = SENTENCAS || {}, cc = s.classificacao_counts || {};
+    const fav = (cc['Favorável'] || 0) + (cc['Acordo'] || 0) + (cc['Parcial'] || 0);
+    const novas = ((PROCESSOS && PROCESSOS.lista) || []).filter(p => p.ano_ajuizamento === (s.ano || anoSelecionado)).length;
+    escreverManchete('mancheteNovidades', `Em ${s.ano || anoSelecionado}: <b>${fmtNum(novas)}</b> novas ações, <b>${fmtNum(fav)}</b> decisões favoráveis ou acordos e <b>${fmtNum((ENCERRADOS && ENCERRADOS.total) || 0)}</b> processos encerrados`
+      + (cc['Revisar'] ? `<small>${fmtNum(cc['Revisar'])} desfecho(s) recente(s) aguardando revisão antes de divulgar.</small>` : ''));
+  } catch (e) { console.error(e); }
+}
+
+/* ---------- Janela de detalhe ---------- */
+function tituloDoCard(el) {
+  const card = el && el.closest('.card, .slide, .apres-slide');
+  const h = card && card.querySelector('h2, h3');
+  return h ? h.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+function abrirDetalheGrafico(chart, elemento, canvasId) {
+  const i = elemento.index;
+  const ehRosca = ['doughnut', 'pie'].includes(chart.config.type);
+  const rotulo = chart.data.labels[i];
+  const serieClicada = ehRosca ? null : (chart.data.datasets[elemento.datasetIndex] || {}).label;
+  const series = chart.data.datasets.filter((ds, k) => chart.isDatasetVisible(k) && (ds.type || chart.config.type) === (ehRosca ? chart.config.type : (ds.type || 'bar')));
+  const totalGeral = chart.data.datasets[0].data.reduce((s, v) => s + (Number(v) || 0), 0);
+
+  let resumo = '';
+  if (ehRosca) {
+    const v = Number(chart.data.datasets[0].data[i]) || 0;
+    resumo = `<div class="det-chips"><div class="det-chip"><span>Quantidade</span><b>${fmtNum(v)}</b></div>
+      <div class="det-chip"><span>Participação</span><b>${totalGeral ? (v / totalGeral * 100).toFixed(1).replace('.', ',') : 0}%</b></div>
+      <div class="det-chip"><span>Total do gráfico</span><b>${fmtNum(totalGeral)}</b></div></div>`;
+  } else {
+    const linhas = chart.data.datasets.map(ds => ({ nome: ds.label || 'Quantidade', v: Number(ds.data[i]) || 0, cor: Array.isArray(ds.backgroundColor) ? ds.backgroundColor[i] : (ds.borderColor && ds.type === 'line' ? ds.borderColor : ds.backgroundColor) }));
+    const somaBarras = chart.data.datasets.filter(ds => (ds.type || 'bar') === 'bar').reduce((s, ds) => s + (Number(ds.data[i]) || 0), 0);
+    const totalBarrasGeral = chart.data.datasets.filter(ds => (ds.type || 'bar') === 'bar').reduce((s, ds) => s + ds.data.reduce((a, v) => a + (Number(v) || 0), 0), 0);
+    resumo = `<div class="det-chips">${linhas.map(l => `<div class="det-chip"><span><i style="background:${typeof l.cor === 'string' ? l.cor : COLORS.serie}"></i>${esc(l.nome)}</span><b>${fmtNum(l.v)}</b></div>`).join('')}
+      ${linhas.length > 1 ? `<div class="det-chip"><span>Total</span><b>${fmtNum(somaBarras)}</b></div>` : ''}
+      ${totalBarrasGeral ? `<div class="det-chip"><span>% do total do gráfico</span><b>${(somaBarras / totalBarrasGeral * 100).toFixed(1).replace('.', ',')}%</b></div>` : ''}</div>`;
+  }
+
+  let lista = '';
+  const fn = DETALHES_GRAFICOS[canvasId];
+  if (fn) {
+    try {
+      const r = fn(String(rotulo), serieClicada, chart);
+      if (r && r.linhas) lista = montarTabelaDetalhe(r);
+    } catch (e) { console.error(e); }
+  }
+  document.getElementById('detSup').textContent = tituloDoCard(chart.canvas);
+  document.getElementById('detTitulo').textContent = String(rotulo) + (serieClicada && chart.data.datasets.length > 1 ? ` · ${serieClicada}` : '');
+  document.getElementById('detResumo').innerHTML = resumo;
+  document.getElementById('detLista').innerHTML = lista;
+  const busca = document.getElementById('detBusca');
+  if (busca) busca.addEventListener('input', () => filtrarTabelaDetalhe(busca.value));
+  document.getElementById('modalDetalhe').classList.add('aberto');
+}
+
+let DET_LINHAS = [], DET_COLUNAS = [];
+const dataOrdenavel = (txt) => { const m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(String(txt || '')) || /^(\d{4})-(\d{2})-(\d{2})/.exec(String(txt || ''));
+  if (!m) return null; return m[1].length === 4 ? m[1] + m[2] + m[3] : m[3] + m[2] + m[1]; };
+function montarTabelaDetalhe(r) {
+  DET_COLUNAS = r.colunas;
+  // Mais recentes primeiro, quando a 1ª coluna é uma data
+  const c0 = r.colunas[0][0];
+  DET_LINHAS = r.linhas.some(l => dataOrdenavel(l[c0])) ? r.linhas.slice().sort((a, b) => (dataOrdenavel(b[c0]) || '').localeCompare(dataOrdenavel(a[c0]) || '')) : r.linhas;
+  return `<div class="det-lista-topo"><span><b>${fmtNum(r.linhas.length)}</b> ${esc(r.nomeItens || 'item(ns)')}</span>
+      ${r.linhas.length > 8 ? '<input id="detBusca" class="det-busca" placeholder="Filtrar esta lista...">' : ''}</div>
+    <div class="det-tabela-wrap"><table class="det-tabela"><thead><tr>${r.colunas.map(c => `<th>${esc(c[1])}</th>`).join('')}</tr></thead>
+    <tbody id="detCorpo">${linhasDetalheHtml(DET_LINHAS)}</tbody></table></div>`;
+}
+function linhasDetalheHtml(linhas) {
+  const lim = 300;
+  const corpo = linhas.slice(0, lim).map(l => `<tr>${DET_COLUNAS.map(c => `<td>${esc(l[c[0]] == null || l[c[0]] === '' ? '—' : l[c[0]])}</td>`).join('')}</tr>`).join('');
+  return corpo + (linhas.length > lim ? `<tr><td colspan="${DET_COLUNAS.length}" class="det-mais">Mostrando ${lim} de ${fmtNum(linhas.length)} — use o filtro para encontrar um item.</td></tr>` : '')
+    + (!linhas.length ? `<tr><td colspan="${DET_COLUNAS.length}" class="det-mais">Nenhum item.</td></tr>` : '');
+}
+function filtrarTabelaDetalhe(termo) {
+  const t = termo.trim().toLowerCase();
+  const f = !t ? DET_LINHAS : DET_LINHAS.filter(l => DET_COLUNAS.some(c => String(l[c[0]] ?? '').toLowerCase().includes(t)));
+  document.getElementById('detCorpo').innerHTML = linhasDetalheHtml(f);
+}
+function fecharDetalheGrafico() { document.getElementById('modalDetalhe').classList.remove('aberto'); }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') fecharDetalheGrafico(); });
+
+/* ---------- O que listar ao clicar em cada gráfico ---------- */
+const COL_TAREFAS = [['data_prevista', 'Prevista'], ['tipo', 'Tipo'], ['titulo', 'Título'], ['processo', 'Processo'], ['responsavel', 'Responsável'], ['situacao', 'Situação'], ['data_conclusao', 'Conclusão']];
+const COL_PROCESSOS = [['numero_cnj', 'Processo'], ['cliente', 'Cliente'], ['assunto', 'Assunto'], ['situacao', 'Situação'], ['area', 'Área'], ['cidade', 'Cidade'], ['data_ultimo_andamento', 'Último andamento']];
+const COL_PARADOS = [['processo', 'Processo'], ['representando', 'Representando'], ['assunto', 'Assunto'], ['orgao', 'Órgão'], ['responsavel', 'Responsável'], ['data_mov', 'Último movimento'], ['dias_parado', 'Dias parado']];
+const COL_CLIENTES = [['nome', 'Cliente'], ['polo', 'Polo'], ['total_processos', 'Processos'], ['total_processos_parados', 'Parados'], ['total_tarefas', 'Tarefas'], ['area_principal', 'Área principal'], ['ultimo_andamento', 'Último andamento']];
+const COL_REMARCACOES = [['detectado_em', 'Percebida em'], ['identificador', 'Tarefa'], ['tipo', 'Tipo'], ['responsavel', 'Responsável'], ['prevista_antes', 'Prevista antes'], ['prevista_depois', 'Prevista depois'], ['dias', 'Dias'], ['situacao', 'Situação atual']];
+const SITUACAO_POR_SERIE = { 'Concluídas': 'Concluída com sucesso', 'Pendentes': 'Pendente', 'Canceladas': 'Cancelado', 'Em execução': 'Em execução' };
+const contemPessoa = (campo, nome) => String(campo || '').split(/\s*[|,]\s*/).some(p => p.trim() === nome);
+const igualOuNaoInformado = (valor, rotulo) => /^n[ãa]o informad/i.test(rotulo) ? !valor : String(valor || '') === rotulo;
+const semParcial = (r) => String(r).replace(/ \(parcial\)$/, '');
+const mesDeData = (txt) => { const m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(String(txt || '')); return m ? { mes: +m[2], ano: +m[3] } : null; };
+const tarefasDoAno = () => (TASKLIST || []).filter(t => t.ano === anoSelecionado);
+const filtrarSituacao = (lista, serie) => (serie === 'Canceladas / outras' || serie === 'Canceladas e outros desfechos')
+  ? lista.filter(t => !['Concluída com sucesso', 'Pendente', 'Em execução'].includes(t.situacao))
+  : (serie === 'Pendentes' || serie === 'Em aberto') ? lista.filter(t => ['Pendente', 'Em execução'].includes(t.situacao))
+  : SITUACAO_POR_SERIE[serie] ? lista.filter(t => t.situacao === SITUACAO_POR_SERIE[serie]) : lista;
+const tarefasDet = (linhas) => ({ colunas: COL_TAREFAS, linhas, nomeItens: 'tarefa(s)' });
+const processosDet = (linhas) => ({ colunas: COL_PROCESSOS, linhas, nomeItens: 'processo(s)' });
+const paradosDet = (linhas) => ({ colunas: COL_PARADOS, linhas: linhas.map(p => Object.assign({}, p, { orgao: orgaoCurto(p.orgao), data_mov: dataBR(p.data_mov), dias_parado: p.dias_parado == null ? 'sem andamento' : p.dias_parado })), nomeItens: 'processo(s) parado(s)' });
+const listaParados = () => PARADOS_ATUAL || [];
+
+Object.assign(DETALHES_GRAFICOS, {
+  monthlyChart: (r, s) => tarefasDet(filtrarSituacao(tarefasDoAno().filter(t => { const d = mesDeData(t.data_prevista); return d && ROTULOS_MESES[d.mes - 1] === semParcial(r); }), s)),
+  cicloRespChart: (r) => tarefasDet(tarefasDoAno().filter(t => contemPessoa(t.responsavel, r) && t.data_conclusao)),
+  grupoChart: (r) => tarefasDet(tarefasDoAno().filter(t => String(t.grupo || '').split(/\s*[|,]\s*/).includes(r))),
+  respChart: (r, s) => tarefasDet(filtrarSituacao(tarefasDoAno().filter(t => contemPessoa(t.responsavel, r)), s)),
+  tipoChart: (r) => { const cat = { processual: 'Processual', atendimento: 'Atendimento/Administrativa', outras: 'Outras (sem vínculo)' }[categoriaTipoChartAtiva];
+    return tarefasDet(tarefasDoAno().filter(t => familiaTipo(t.tipo) === r && (!cat || t.categoria === cat))); },
+  taskTypeChart: (r, s) => tarefasDet(tarefasDoAno().filter(t => contemPessoa(t.responsavel, r) && (!s || t.categoria === s))),
+  taskTypeDoughnut: (r) => tarefasDet(tarefasDoAno().filter(t => t.categoria === r)),
+  remarcadasRespChart: (r) => ({ colunas: COL_REMARCACOES, linhas: (REMARCACOES.eventos || []).filter(e => e.ano === anoSelecionado && contemPessoa(e.responsavel, r)), nomeItens: 'remarcação(ões)' }),
+  remarcadasTipoChart: (r) => ({ colunas: COL_REMARCACOES, linhas: (REMARCACOES.eventos || []).filter(e => e.ano === anoSelecionado && familiaTipo(e.tipo) === r), nomeItens: 'remarcação(ões)' }),
+  processosJusticaChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => igualOuNaoInformado(p.justica, r))),
+  processosEstadoChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => igualOuNaoInformado(p.estado, r))),
+  processosAreaChart: (r, s) => processosDet((PROCESSOS.lista || []).filter(p => igualOuNaoInformado(p.area, r) && (!s || (s === 'Estimada') === !!p.area_estimada))),
+  processosMovimentoChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.situacao === 'Ativo' && p.faixa_movimento === r)),
+  processosPoloChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.polo === r)),
+  processosNovosTipoChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.ano_ajuizamento === anoSelecionado && igualOuNaoInformado(p.area, r))),
+  processosNovosMesChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.ano_ajuizamento === anoSelecionado && ROTULOS_MESES[mesDaDataNoAno(p.data_entrada, anoSelecionado)] === semParcial(r))),
+  novasAcoesAreaChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.ano_ajuizamento === anoSelecionado && igualOuNaoInformado(p.area, r))),
+  novasAcoesMesChart: (r) => processosDet((PROCESSOS.lista || []).filter(p => p.ano_ajuizamento === anoSelecionado && ROTULOS_MESES[mesDaDataNoAno(p.data_entrada, anoSelecionado)] === semParcial(r))),
+  mapaCidadesChart: (r) => { const [cid, uf] = r.split(' · ');
+    return processosDet((PROCESSOS.lista || []).filter(p => (p.cidade || 'Não informada') === cid && (!uf || UF_SIGLA[p.estado] === uf || p.estado === uf) && (!CIDADES_ESTADO_FILTRO || p.estado === CIDADES_ESTADO_FILTRO))); },
+  stalledAreaChart: (r) => paradosDet(listaParados().filter(p => igualOuNaoInformado(p.area, r))),
+  stalledRespChart: (r) => paradosDet(listaParados().filter(p => contemPessoa(p.responsavel, r))),
+  stalledOrgaoChart: (r) => paradosDet(listaParados().filter(p => igualOuNaoInformado(orgaoCurto(p.orgao), r))),
+  stalledFaixaChart: (r) => paradosDet(todosParados().filter(p => p.faixa === r)),
+  clientesAreaChart: (r) => ({ colunas: COL_CLIENTES, linhas: (CLIENTES.lista || []).filter(c => igualOuNaoInformado(c.area_principal, r)), nomeItens: 'cliente(s)' }),
+  clientesPoloChart: (r) => ({ colunas: COL_CLIENTES, linhas: (CLIENTES.lista || []).filter(c => c.polo === r), nomeItens: 'cliente(s)' }),
+  sentencasMesChart: (r, s) => ({ colunas: [['data', 'Data'], ['numero_cnj', 'Processo'], ['cliente', 'Cliente'], ['classificacao', 'Classificação'], ['resumo', 'Resumo']],
+    linhas: (SENTENCAS.lista || []).filter(x => { const d = mesDeData(x.data); return d && ROTULOS_MESES[d.mes - 1] === semParcial(r) && (!s || x.classificacao === s); }), nomeItens: 'decisão(ões)' }),
+  encerradosMesChart: (r) => ({ colunas: [['data', 'Data'], ['numero_cnj', 'Processo'], ['cliente', 'Cliente'], ['area', 'Área'], ['evento', 'Andamento'], ['situacao_cadastro', 'No cadastro']],
+    linhas: ((ENCERRADOS && ENCERRADOS.lista) || []).filter(x => { const d = mesDeData(x.data); return d && ROTULOS_MESES[d.mes - 1] === semParcial(r); }), nomeItens: 'processo(s) encerrado(s)' }),
+});
 
 /**
  * Corta os meses sem nenhuma tarefa nas PONTAS (início e fim) de uma lista
@@ -296,7 +786,7 @@ function graficoMesAMes(canvasId, ano, contagens, rotuloSerie) {
   const n = qtdMesesVisiveis(ano, contagens);
   criarGrafico(canvasId, {
     type: 'bar',
-    data: { labels: NOMES_MESES_CURTOS.slice(0, n), datasets: [{ label: rotuloSerie, data: contagens.slice(0, n), backgroundColor: COLORS.serie, borderRadius: 5, maxBarThickness: 46 }] },
+    data: { labels: NOMES_MESES_CURTOS.slice(0, n).map((m, i) => (ano === new Date().getFullYear() && i === new Date().getMonth()) ? m + ' (parcial)' : m), datasets: [{ label: rotuloSerie, data: contagens.slice(0, n), backgroundColor: COLORS.serie, borderRadius: 5, maxBarThickness: 46 }] },
     options: {
       responsive: true, maintainAspectRatio: false,
       plugins: { legend: { display: false } },
@@ -316,10 +806,14 @@ function mesDaDataNoAno(dataBr, ano) {
 /** Aplica o ano escolhido: recalcula DATA/TASKTYPE/INDICADORES a partir dos dados já carregados. */
 function aplicarAnoSelecionado(ano) {
   anoSelecionado = ano;
+  const vencidasExec = ((PENDENCIAS.em_execucao || {}).total_atrasadas) || 0;
+  const vencidasRevisao = ((PENDENCIAS.revisao || {}).total_atrasadas) || 0;
   DATA = Object.assign({}, POR_ANO[ano], {
     overdue_list: PENDENCIAS.overdue_list,
     upcoming_list: PENDENCIAS.upcoming_list,
-    total_atrasadas: PENDENCIAS.total_atrasadas,
+    // Prazo vencido em aberto = Pendente + Em execução + Revisão (antes contava só Pendente).
+    total_atrasadas: (PENDENCIAS.total_atrasadas || 0) + vencidasExec + vencidasRevisao,
+    vencidas_por_situacao: { 'Pendente': PENDENCIAS.total_atrasadas || 0, 'Em execução': vencidasExec, 'Revisão': vencidasRevisao },
     total_pendentes: PENDENCIAS.total_pendentes,
   });
   TASKTYPE = TIPOS_TAREFA_POR_ANO[ano];
@@ -338,6 +832,7 @@ function popularSeletorAno() {
     renderizarTiposTarefa();
     renderizarIndicadores();
     renderizarApresentacao();
+    atualizarManchetes();
   };
 }
 
@@ -349,8 +844,10 @@ function popularSeletoresComparativo() {
   selA.innerHTML = optsAno;
   selB.innerHTML = optsAno;
   // Padrão: os dois anos mais recentes (ou o mesmo ano duas vezes, se só existir um).
-  selA.value = ANOS_DISPONIVEIS[Math.max(0, ANOS_DISPONIVEIS.length - 2)];
-  selB.value = ANOS_DISPONIVEIS[ANOS_DISPONIVEIS.length - 1];
+  const anoB = anoPadraoDisponivel();
+  const idxB = ANOS_DISPONIVEIS.indexOf(anoB);
+  selA.value = ANOS_DISPONIVEIS[Math.max(0, idxB - 1)];
+  selB.value = anoB;
 
   const meses = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
   const optsMes = meses.map((m, i) => `<option value="${i}">${m}</option>`).join('');
@@ -529,6 +1026,10 @@ function renderizarComparativo() {
   }
   .chart-wrap-scroll .chart-wrap-inner{position:relative; width:100%;}
   .chart-wrap-scroll canvas{max-height:none; width:100% !important;}
+  /* Janela de rolagem "virtual": o gráfico tem só a altura visível e fica parado
+     (sticky); a rolagem troca quais barras ele mostra. Antes o canvas tinha a altura
+     de TODAS as barras (~9.000 px com ~300 tipos) e deixava a aba Produção lenta. */
+  .chart-wrap-scroll .chart-janela{position:sticky; top:0; width:100%;}
   .chart-wrap-scroll::-webkit-scrollbar{ width:10px; }
   .chart-wrap-scroll::-webkit-scrollbar-track{ background:var(--panel-2); border-radius:0 8px 8px 0; }
   .chart-wrap-scroll::-webkit-scrollbar-thumb{ background:var(--border); border-radius:6px; border:2px solid var(--panel-2); }
@@ -942,6 +1443,39 @@ function renderizarComparativo() {
     padding:6px 14px; border-radius:8px; font-size:11.5px; cursor:pointer;
   }
   .logout-btn:hover{color:var(--text); border-color:var(--accent);}
+
+  /* ===== Janela de detalhe dos gráficos ===== */
+  .modal-detalhe{position:fixed; inset:0; background:rgba(0,0,0,.72); display:none; align-items:flex-start; justify-content:center; z-index:9999; padding:5vh 16px; overflow:auto;}
+  .modal-detalhe.aberto{display:flex;}
+  .modal-detalhe .det-caixa{background:#121211; border:1px solid rgba(234,179,8,.35); border-radius:16px; width:min(1100px,100%); padding:22px 24px; box-shadow:0 20px 60px rgba(0,0,0,.6);}
+  .det-topo{display:flex; justify-content:space-between; gap:16px; align-items:flex-start; margin-bottom:14px;}
+  .det-sup{font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); font-weight:700;}
+  .det-titulo{font-size:22px; font-weight:700; color:var(--text); margin-top:4px;}
+  .det-fechar{background:transparent; border:1px solid rgba(255,255,255,.15); color:var(--text); border-radius:10px; width:36px; height:36px; font-size:20px; cursor:pointer;}
+  .det-fechar:hover{border-color:var(--accent);}
+  .det-chips{display:flex; flex-wrap:wrap; gap:10px; margin-bottom:16px;}
+  .det-chip{background:#1a1a19; border:1px solid rgba(255,255,255,.08); border-radius:12px; padding:10px 14px; min-width:120px;}
+  .det-chip span{display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em;}
+  .det-chip span i{width:9px; height:9px; border-radius:3px; display:inline-block;}
+  .det-chip b{display:block; font-size:22px; color:var(--text); margin-top:4px;}
+  .det-lista-topo{display:flex; justify-content:space-between; align-items:center; gap:12px; margin:6px 0 10px; color:var(--muted); font-size:13px;}
+  .det-lista-topo b{color:var(--text);}
+  .det-busca{background:#0d0d0c; border:1px solid rgba(255,255,255,.12); color:var(--text); border-radius:10px; padding:8px 12px; width:280px; font-size:13px;}
+  .det-tabela-wrap{max-height:55vh; overflow:auto; border:1px solid rgba(255,255,255,.06); border-radius:10px;}
+  .det-tabela{width:100%; border-collapse:collapse; font-size:12.5px;}
+  .det-tabela th{position:sticky; top:0; background:#1a1a19; color:var(--muted); text-align:left; font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.04em; padding:9px 10px;}
+  .det-tabela td{padding:8px 10px; border-top:1px solid rgba(255,255,255,.05); color:var(--text); vertical-align:top;}
+  .det-tabela tr:hover td{background:rgba(234,179,8,.05);}
+  .det-mais{color:var(--muted); text-align:center; font-style:italic;}
+  .dica-clique{font-size:11.5px; color:var(--muted); margin:-6px 0 10px;}
+
+  .manchete{background:linear-gradient(90deg, rgba(234,179,8,.10), rgba(234,179,8,0) 70%); border-left:3px solid var(--accent); border-radius:10px; padding:14px 18px; margin:4px 0 18px; font-size:17px; line-height:1.5; color:var(--text);}
+  .manchete b{color:var(--accent);}
+  .manchete small{display:block; font-size:12.5px; color:var(--muted); margin-top:4px;}
+
+  .mapa-legenda{display:flex; flex-wrap:wrap; gap:10px 14px; justify-content:center; margin-top:10px; font-size:11.5px; color:var(--muted);}
+  .mapa-legenda span{display:flex; align-items:center; gap:6px;}
+  .mapa-legenda i{width:14px; height:10px; border-radius:3px; display:inline-block;}
 </style>
 <!-- ===================================================================
      TEMA NOVO (vidro, preto e amarelo) — só aparência (cores, fundo,
@@ -981,12 +1515,10 @@ function renderizarComparativo() {
   body::before{
     width:800px; height:800px; top:-260px; left:-140px;
     background:radial-gradient(circle, rgba(250,204,21,.08) 0%, transparent 70%);
-    animation:temaDrift1 20s ease-in-out infinite alternate;
   }
   body::after{
     width:650px; height:650px; bottom:-160px; right:-140px;
     background:radial-gradient(circle, rgba(245,158,11,.07) 0%, transparent 70%);
-    animation:temaDrift2 16s ease-in-out infinite alternate;
   }
   @keyframes temaDrift1{from{transform:translate(0,0) scale(1);} to{transform:translate(60px,40px) scale(1.1);}}
   @keyframes temaDrift2{from{transform:translate(0,0);} to{transform:translate(-40px,-60px);}}
@@ -1018,8 +1550,9 @@ function renderizarComparativo() {
 
   /* Cartões de vidro */
   .card{
+    /* Sem backdrop-filter: com dezenas de cartões, o desfoque era recalculado a cada
+       quadro (o fundo animado forçava isso) e deixava rolagem e abas travadas. */
     background:var(--glass);
-    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
     border:1px solid var(--border); border-radius:16px; box-shadow:none;
   }
   .card:hover{border-color:var(--border-2); box-shadow:0 10px 30px -18px rgba(250,204,21,.35); transform:none;}
@@ -1029,7 +1562,6 @@ function renderizarComparativo() {
   .kpi{
     position:relative; overflow:hidden;
     background:var(--glass);
-    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
     border:1px solid var(--border); border-radius:16px; padding:18px 20px;
     transition:border-color .2s ease;
   }
@@ -1040,6 +1572,16 @@ function renderizarComparativo() {
   .kpi:nth-child(4n+4)::before{background:linear-gradient(90deg, #fef08a, #eab308);}
   .kpi .label{font-size:10.5px; color:var(--text-3); text-transform:uppercase; letter-spacing:.8px;}
   .kpi .value{letter-spacing:-.8px;}
+  .kpi .kpi-sub{font-size:11.5px; color:var(--muted); margin-top:6px; line-height:1.35;}
+  .kpi.neutral .value{color:var(--text-2, #d6d3d1);}
+  .kpi-grid.cinco{grid-template-columns:repeat(5, minmax(0,1fr));}
+  @media (max-width:1100px){ .kpi-grid.cinco{grid-template-columns:repeat(auto-fit, minmax(170px,1fr));} }
+  .estimada{color:var(--muted); cursor:help;}
+  /* o campo de arquivo escondido herdava width:100% de .login-field input e esticava a página */
+  .login-field input.file-input-oculto{width:1px !important; height:1px !important; padding:0 !important; border:0 !important;}
+  .file-upload-field{position:relative; min-width:0;}
+  @media (max-width:760px){ #formAtualizarPlanilha{grid-template-columns:1fr !important;} }
+  .nota-grafico{font-size:11.5px; color:var(--muted); margin:-4px 0 10px; line-height:1.4;}
 
   /* Menu */
   .navbar{
@@ -1263,11 +1805,12 @@ function renderizarComparativo() {
   <div id="comparativoResumo" style="margin-top:16px; font-size:13px; color:var(--text); display:flex; gap:24px; flex-wrap:wrap;"></div>
 </div>
 
-<div class="kpi-grid" id="kpiGrid"></div>
+<div class="kpi-grid cinco" id="kpiGrid"></div>
 
 <div class="grid">
   <div class="card">
-    <h2><span class="dot" style="background:var(--accent)"></span>Evolução mensal — Total x Concluídas x Pendentes</h2>
+    <h2><span class="dot" style="background:var(--accent)"></span>Tarefas por mês — concluídas, em aberto e outros desfechos</h2>
+    <div class="nota-grafico" id="notaMonthly">Mês pela data prevista da tarefa. O número no topo é o total do mês.</div>
     <canvas id="monthlyChart"></canvas>
   </div>
   <div class="card">
@@ -1279,26 +1822,30 @@ function renderizarComparativo() {
 <div class="grid3">
   <div class="card">
     <h2><span class="dot" style="background:var(--purple)"></span>Tarefas por responsável</h2>
+    <div class="nota-grafico" id="notaResp"></div>
     <div class="chart-wrap" id="respChartWrap"><canvas id="respChart"></canvas></div>
   </div>
   <div class="card">
     <h2><span class="dot" style="background:var(--teal)"></span>Tipos de tarefa mais frequentes</h2>
+    <div class="nota-grafico" id="notaTipos"></div>
     <div class="tag-row" id="tipoCategoriaTabs">
       <button class="tab-btn" data-cat="processual" type="button">Processuais</button>
       <button class="tab-btn" data-cat="atendimento" type="button">Administrativas</button>
       <button class="tab-btn" data-cat="outras" type="button">Outras</button>
     </div>
-    <div class="chart-wrap-scroll" id="tipoChartWrap"><div class="chart-wrap-inner" id="tipoChartInner"><canvas id="tipoChart"></canvas></div></div>
+    <div class="chart-wrap-scroll" id="tipoChartWrap"><div class="chart-wrap-inner" id="tipoChartInner"><div class="chart-janela" id="tipoChartJanela"><canvas id="tipoChart"></canvas></div></div></div>
   </div>
 </div>
 
 <div class="grid3">
   <div class="card">
-    <h2><span class="dot" style="background:var(--amber)"></span>Situação dos processos</h2>
-    <div class="progress-list" id="sitProcLista"></div>
+    <h2><span class="dot" style="background:var(--amber)"></span>Tempo médio para concluir, por responsável</h2>
+    <div class="nota-grafico" id="notaCiclo"></div>
+    <div class="chart-wrap" id="cicloRespChartWrap"><canvas id="cicloRespChart"></canvas></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--red)"></span>Áreas / grupos de trabalho</h2>
+    <h2><span class="dot" style="background:var(--red)"></span>Grupos de trabalho</h2>
+    <div class="nota-grafico" id="notaGrupos"></div>
     <div class="chart-wrap" id="grupoChartWrap"><canvas id="grupoChart"></canvas></div>
   </div>
 </div>
@@ -1422,12 +1969,13 @@ function renderizarComparativo() {
 <div class="tab-panel" id="painel-tipo">
 <div class="grid" id="section-tipo">
   <div class="card">
-    <h2><span class="dot" style="background:var(--teal)"></span>Tarefas por tipo: Processuais x Administrativas x Outras</h2>
+    <h2><span class="dot" style="background:var(--teal)"></span>Categoria das tarefas, por responsável</h2>
     <div class="chart-wrap" id="taskTypeChartWrap"><canvas id="taskTypeChart"></canvas></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--amber)"></span>Distribuição geral por categoria</h2>
-    <canvas id="taskTypeDoughnut"></canvas>
+    <h2><span class="dot" style="background:var(--amber)"></span>Tarefas do ano por categoria</h2>
+    <div class="nota-grafico">Processual = ligada a um processo · Atendimento/Administrativa = ligada a um atendimento · Outras = sem vínculo.</div>
+    <div class="chart-wrap" id="taskTypeDoughnutWrap"><canvas id="taskTypeDoughnut"></canvas></div>
   </div>
 </div>
 
@@ -1454,43 +2002,38 @@ function renderizarComparativo() {
 
 <div class="tab-panel" id="painel-indicadores">
 <h1 id="section-indicadores" style="margin-top:0;">Indicadores</h1>
-<div class="subtitle">Análises mais profundas sobre como o trabalho é feito — quem representamos, área do direito e como as tarefas são delegadas. Alguns indicadores (horas trabalhadas, instância, fase, vara) ainda não aparecem aqui porque a planilha não tem esse dado preenchido de forma consistente ainda.</div>
+<div class="subtitle">Como o trabalho é feito — quem representamos, assuntos mais comuns e como as tarefas são delegadas. Processos novos ficam na aba Novidades. Alguns indicadores (horas trabalhadas, instância, fase, vara) ainda não aparecem aqui porque esse dado não está preenchido de forma consistente no ProJuris.</div>
+<div class="manchete" id="mancheteIndicadores"></div>
 
-<div class="card full">
-  <h2><span class="dot" style="background:var(--red)"></span>Polo no processo — produção geral</h2>
-  <div style="max-width:420px; margin:0 auto;"><canvas id="indicadoresPoloChart"></canvas></div>
+<div class="grid">
+<div class="card">
+  <h2><span class="dot" style="background:var(--red)"></span>Polo no processo — tarefas do ano</h2>
+  <div class="nota-grafico" id="notaPoloInd"></div>
+  <div class="chart-wrap" id="indicadoresPoloChartWrap"><canvas id="indicadoresPoloChart"></canvas></div>
+</div>
+<div class="card">
+  <h2><span class="dot" style="background:var(--accent)"></span>Autoatribuídas x delegadas</h2>
+  <div class="nota-grafico" id="notaDelegacao">Autoatribuída: quem criou a tarefa é quem executa. Delegada: foi passada para outra pessoa.</div>
+  <div class="chart-wrap" id="delegacaoChartWrap"><canvas id="delegacaoChart"></canvas></div>
+</div>
 </div>
 
 <div class="card full">
-  <h2><span class="dot" style="background:var(--purple)"></span>Área do direito mais frequente</h2>
+  <h2><span class="dot" style="background:var(--purple)"></span>Assuntos mais frequentes nas tarefas do ano</h2>
+  <div class="nota-grafico">Assunto do processo ligado à tarefa (grafias e maiúsculas diferentes já somadas).</div>
   <div class="chart-wrap" id="areaDireitoChartWrap"><canvas id="areaDireitoChart"></canvas></div>
 </div>
 
-<div class="card full">
-  <h2><span class="dot" style="background:var(--teal)"></span>Processos novos em <span id="anoProcessosNovos"></span> (<span id="countProcessosNovos"></span>)</h2>
-  <div class="subtitle" style="margin-bottom:16px;">Processos novos mês a mês, pelo mês em que o processo entrou no escritório — conforme novas planilhas forem chegando, esse número e os gráficos abaixo se atualizam sozinhos.</div>
-  <div class="chart-wrap" id="processosNovosMesChartWrap" style="height:300px;"><canvas id="processosNovosMesChart"></canvas></div>
-</div>
-
-<div class="card full">
-  <h2><span class="dot" style="background:var(--pink)"></span>Tipos de processo mais frequentes em <span id="anoProcessosNovosTipo"></span></h2>
-  <div class="subtitle" style="margin-bottom:16px;">Área do direito dos processos novos do ano, do mais frequente para o menos frequente.</div>
-  <div class="chart-wrap" id="processosNovosTipoChartWrap"><canvas id="processosNovosTipoChart"></canvas></div>
-</div>
-
-<div class="card full">
-  <h2><span class="dot" style="background:var(--accent)"></span>Autoatribuídas x Delegadas</h2>
-  <div class="subtitle" style="margin-bottom:16px;">Quando quem cria a tarefa também é quem a executa (autoatribuída), ou quando é passada para outra pessoa do escritório (delegada).</div>
-  <div style="max-width:420px; margin:0 auto;"><canvas id="delegacaoChart"></canvas></div>
-</div>
 
 </div><!-- fim painel-indicadores -->
 
 <div class="tab-panel" id="painel-parados">
 <h1 id="section-parados" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/></svg> Processos parados</h1>
-<div class="subtitle">Processos que acabaram de cruzar 90 dias sem nenhuma movimentação.</div>
+<div class="subtitle">Processos ativos ou suspensos sem nenhum andamento há 90 dias ou mais. Arquivados, encerrados e substabelecidos não entram.</div>
+<div class="manchete" id="mancheteParados"></div>
 
-<h2 style="font-size:16px; margin:8px 0 14px 0; display:flex; align-items:center; gap:8px;"><span class="dot" style="background:var(--amber)"></span>Recentes — entre 90 e 120 dias sem movimentação</h2>
+<div class="tag-row" id="faixasParados" style="margin:6px 0 6px;"></div>
+<div class="nota-grafico" id="notaFaixaParados" style="margin:0 0 14px;"></div>
 
 <div class="kpi-grid" id="kpiGridStalled"></div>
 
@@ -1500,26 +2043,29 @@ function renderizarComparativo() {
     <div class="progress-list" id="stalledSituacaoLista"></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--teal)"></span>Área (top 10)</h2>
+    <h2><span class="dot" style="background:var(--teal)"></span>Área do direito</h2>
+    <div class="nota-grafico" id="notaAreaParados"></div>
     <div class="chart-wrap" id="stalledAreaChartWrap"><canvas id="stalledAreaChart"></canvas></div>
   </div>
 </div>
 
 <div class="grid3">
   <div class="card">
-    <h2><span class="dot" style="background:var(--purple)"></span>Responsáveis</h2>
+    <h2><span class="dot" style="background:var(--purple)"></span>Responsáveis (pessoas)</h2>
+    <div class="nota-grafico" id="notaRespParados"></div>
     <div class="chart-wrap" id="stalledRespChartWrap"><canvas id="stalledRespChart"></canvas></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--amber)"></span>Órgão / Tribunal (top 8)</h2>
+    <h2><span class="dot" style="background:var(--amber)"></span>Órgão / tribunal (8 com mais processos)</h2>
     <div class="chart-wrap" id="stalledOrgaoChartWrap"><canvas id="stalledOrgaoChart"></canvas></div>
   </div>
 </div>
 
 <div class="grid">
   <div class="card">
-    <h2><span class="dot" style="background:var(--red)"></span>Polo no processo — quem estamos representando</h2>
-    <canvas id="stalledPoloChart"></canvas>
+    <h2><span class="dot" style="background:var(--red)"></span>Tempo sem movimentação</h2>
+    <div class="nota-grafico">Todos os processos parados, por faixa. Clique numa barra para ver a lista.</div>
+    <div class="chart-wrap" id="stalledFaixaChartWrap"><canvas id="stalledFaixaChart"></canvas></div>
   </div>
   <div class="card">
     <h2><span class="dot" style="background:var(--accent)"></span>Prioridade de atuação</h2>
@@ -1550,20 +2096,22 @@ function renderizarProducao() {
 
 // ===== KPIs =====
 const s = DATA.situacao_counts;
+const nConcl = s['Concluída com sucesso'] || 0;
+const nAberto = (s['Pendente'] || 0) + (s['Em execução'] || 0) + (s['Revisão'] || 0);
+const nOutros = (s['Cancelado'] || 0) + (s['Concluída sem sucesso'] || 0);
+const venc = DATA.vencidas_por_situacao || {};
 const kpis = [
-  {label:'Total de tarefas (' + anoSelecionado + ')', value: DATA.total, cls:'accent'},
-  {label:'Concluídas com sucesso', value: s['Concluída com sucesso']||0, cls:'green'},
-  {label:'Pendentes', value: s['Pendente']||0, cls:'amber'},
-  {label:'Em execução', value: s['Em execução']||0, cls:'amber'},
-  {label:'Canceladas', value: s['Cancelado']||0, cls:'red'},
-  {label:'Concluídas sem sucesso', value: s['Concluída sem sucesso']||0, cls:'red'},
-  {label:'Processos distintos', value: DATA.processos_distintos, cls:'purple'},
-  {label:'Prazos vencidos em aberto', value: DATA.total_atrasadas, cls:'red'},
+  {label:'Tarefas de ' + anoSelecionado, value: DATA.total, cls:'accent', sub: `em ${fmtNum(DATA.processos_distintos)} processos`},
+  {label:'Concluídas com sucesso', value: nConcl, cls:'green', sub: `${fmtPct(nConcl, DATA.total)} do total`},
+  {label:'Em aberto', value: nAberto, cls:'amber', sub: `${fmtNum(s['Pendente']||0)} pendentes · ${fmtNum(s['Em execução']||0)} em execução · ${fmtNum(s['Revisão']||0)} em revisão`},
+  {label:'Prazos vencidos em aberto', value: DATA.total_atrasadas, cls:'red', sub: Object.entries(venc).filter(([, n]) => n).map(([k, n]) => `${fmtNum(n)} ${k === 'Pendente' ? 'pendentes' : k.toLowerCase()}`).join(' · ') || 'nenhum'},
+  {label:'Canceladas ou sem sucesso', value: nOutros, cls:'neutral', sub: `${fmtNum(s['Cancelado']||0)} canceladas · ${fmtNum(s['Concluída sem sucesso']||0)} sem sucesso`},
 ];
 document.getElementById('kpiGrid').innerHTML = kpis.map((k, i) => `
   <div class="kpi ${k.cls}">
     <div class="label">${k.label}</div>
     <div class="value" id="kpiValor${i}">0</div>
+    ${k.sub ? `<div class="kpi-sub">${k.sub}</div>` : ''}
   </div>
 `).join('');
 kpis.forEach((k, i) => animarContador(document.getElementById('kpiValor' + i), k.value));
@@ -1578,26 +2126,26 @@ const gradienteConcluidas = monthlyCtx.createLinearGradient(0, 0, 0, 280);
 gradienteConcluidas.addColorStop(0, 'rgba(74,222,128,.22)');
 gradienteConcluidas.addColorStop(1, 'rgba(74,222,128,0)');
 
+const hojeMensal = new Date();
+const mesParcial = (anoSelecionado === hojeMensal.getFullYear()) ? hojeMensal.getMonth() : -1;
 criarGrafico('monthlyChart', {
   type:'bar',
   data:{
-    labels: mesesVisiveis.map(m=>m.mes_nome),
+    labels: mesesVisiveis.map(m => ROTULOS_MESES.indexOf(m.mes_nome) === mesParcial ? m.mes_nome + ' (parcial)' : m.mes_nome),
+    // Barras empilhadas por situação: a altura é o total do mês (escrito no topo) e cada
+    // cor mostra quanto daquilo foi concluído, está pendente ou teve outro desfecho.
     datasets:[
-      {label:'Total', data: mesesVisiveis.map(m=>m.total), backgroundColor:COLORS.contexto, borderRadius:6, borderSkipped:false, order:3, yAxisID:'y'},
-      {label:'Concluídas', data: mesesVisiveis.map(m=>m.concluidas), type:'line', borderColor:COLORS.green, backgroundColor:gradienteConcluidas, fill:true, tension:.35, pointRadius:3, order:1, yAxisID:'y'},
-      {label:'Pendentes', data: mesesVisiveis.map(m=>m.pendentes), type:'line', borderColor:COLORS.amber, backgroundColor:COLORS.amber, tension:.35, pointRadius:3, order:2, yAxisID:'y1'},
+      {label:'Concluídas', data: mesesVisiveis.map(m=>m.concluidas), backgroundColor:COLORS.green, stack:'m', borderRadius:4},
+      {label:'Em aberto', data: mesesVisiveis.map(m=>m.pendentes + (m.em_execucao||0)), backgroundColor:COLORS.amber, stack:'m', borderRadius:4},
+      {label:'Canceladas e outros desfechos', data: mesesVisiveis.map(m=>Math.max(0, m.total - m.concluidas - m.pendentes - (m.em_execucao||0))), backgroundColor:COLORS.neutroEscuro, stack:'m', borderRadius:4},
     ]
   },
   options:{
     responsive:true,
     plugins:{legend:{position:'bottom'}},
     scales:{
-      x:{grid:{color:COLORS.grade}},
-      // Duas escalas: "Total"/"Concluídas" na esquerda, "Pendentes" na direita — sem
-      // isso, como Pendentes é um número bem menor, a linha ficava quase reta perto
-      // do zero e escondia a variação real mês a mês.
-      y:{grid:{color:COLORS.grade}, beginAtZero:true, position:'left', title:{display:true, text:'Total / Concluídas'}},
-      y1:{grid:{display:false}, beginAtZero:true, position:'right', title:{display:true, text:'Pendentes'}, ticks:{color:COLORS.amber}}
+      x:{stacked:true, grid:{display:false}},
+      y:{stacked:true, grid:{color:COLORS.grade}, beginAtZero:true},
     }
   }
 });
@@ -1616,6 +2164,10 @@ renderizarListaProgresso('situacaoLista', s, sitColors);
 
 // ===== Responsável stacked bar =====
 const respLabels = Object.keys(DATA.resp_situacao);
+const somaResp = respLabels.reduce((t, r) => t + (DATA.resp_situacao[r].total || 0), 0);
+document.getElementById('notaResp').textContent = somaResp > DATA.total
+  ? `Tarefa com mais de um responsável conta para cada um — por isso a soma das barras (${fmtNum(somaResp)}) passa do total de ${fmtNum(DATA.total)} tarefas.`
+  : '';
 setBarHeight('respChart', respLabels.length);
 criarGrafico('respChart', {
   type:'bar',
@@ -1648,12 +2200,17 @@ const MAPA_TIPO_COUNTS = {
 };
 function renderizarTipoChart(categoria) {
   categoriaTipoChartAtiva = categoria;
+  const nTipos = Object.keys(DATA.tipo_counts || {}).length;
+  document.getElementById('notaTipos').textContent = DATA.tipos_distintos_original && DATA.tipos_distintos_original > nTipos
+    ? `Tipos parecidos foram somados (ex.: "Manifestação", "Manifestação (5 dias)" e "(15 dias)" contam juntos). Clique numa barra para ver as tarefas. Role a lista para ver todos.`
+    : 'Clique numa barra para ver as tarefas. Role a lista para ver todos.';
   document.querySelectorAll('#tipoCategoriaTabs .tab-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.cat === categoria);
   });
   const contagem = MAPA_TIPO_COUNTS[categoria] || {};
   const tipoLabels = Object.keys(contagem);
-  setBarHeightScroll('tipoChart', tipoLabels.length, 30, 220, 13);
+  const { itensVisiveis } = setBarHeightScroll('tipoChart', tipoLabels.length, 30, 220, 13);
+  const maiorValor = Math.max(0, ...tipoLabels.map(t => contagem[t]));
   criarGrafico('tipoChart', {
     type:'bar',
     data:{
@@ -1665,9 +2222,11 @@ function renderizarTipoChart(categoria) {
       responsive:true,
       maintainAspectRatio:false,
       plugins:{legend:{display:false}},
-      scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}
+      scales:{x:{grid:{color:COLORS.grade}, beginAtZero:true, suggestedMax: maiorValor},
+              y:{grid:{display:false}, min: 0, max: itensVisiveis - 1}}
     }
   });
+  ligarRolagemVirtual('tipoChart', 30, itensVisiveis, tipoLabels.length);
 }
 document.querySelectorAll('#tipoCategoriaTabs .tab-btn').forEach(btn => {
   btn.onclick = () => renderizarTipoChart(btn.dataset.cat);
@@ -1676,11 +2235,27 @@ renderizarTipoChart(MAPA_TIPO_COUNTS[categoriaTipoChartAtiva] && Object.keys(MAP
   ? categoriaTipoChartAtiva
   : 'processual');
 
-// ===== Situação do processo (lista de progresso) =====
-renderizarListaProgresso('sitProcLista', DATA.sitproc_counts);
+// ===== Tempo médio de conclusão (dias entre criar e concluir a tarefa) =====
+const ciclo = (INDICADORES && INDICADORES.ciclo_por_responsavel) || {};
+const MIN_CONCLUIDAS_CICLO = 20;  // média com poucas tarefas engana (ex.: 1 tarefa concluída em 4 dias)
+const concluidasDe = (n) => ((DATA.resp_situacao || {})[n] || {}).concluidas || 0;
+const cicloLabels = Object.keys(ciclo).filter(n => !ehGrupoTrabalho(n) && concluidasDe(n) >= MIN_CONCLUIDAS_CICLO).sort((a, b) => ciclo[a] - ciclo[b]);
+document.getElementById('notaCiclo').textContent = (INDICADORES && INDICADORES.ciclo_medio_geral != null)
+  ? `Média do escritório: ${fmtNum(INDICADORES.ciclo_medio_geral)} dias entre criar e concluir a tarefa. Barra menor = conclui mais rápido. Só quem concluiu ${MIN_CONCLUIDAS_CICLO}+ tarefas no ano.`
+  : 'Dias entre criar e concluir a tarefa. Barra menor = conclui mais rápido.';
+setBarHeight('cicloRespChart', cicloLabels.length);
+criarGrafico('cicloRespChart', {
+  type:'bar',
+  data:{ labels: cicloLabels, datasets:[{ label:'Dias em média', data: cicloLabels.map(n => ciclo[n]), backgroundColor:COLORS.serie, borderRadius:5 }] },
+  manterOrdem: true,
+  options:{ indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}},
+    scales:{ x:{grid:{color:COLORS.grade}, title:{display:true, text:'dias'}}, y:{grid:{display:false}} } }
+});
 
 // ===== Grupos de trabalho =====
 const grLabels = Object.keys(DATA.grupo_counts);
+const comGrupo = grLabels.reduce((t, g) => t + DATA.grupo_counts[g], 0);
+document.getElementById('notaGrupos').textContent = `Só ${fmtNum(comGrupo)} das ${fmtNum(DATA.total)} tarefas (${fmtPct(comGrupo, DATA.total)}) estão ligadas a um grupo de trabalho no ProJuris.`;
 setBarHeight('grupoChart', grLabels.length);
 criarGrafico('grupoChart', {
   type:'bar',
@@ -1705,7 +2280,7 @@ function overdueRow(r){
       <td>${esc(r.tipo)}</td>
       <td>${esc(r.responsavel)}</td>
       <td>${esc(r.processo) || '—'}</td>
-      <td>${esc(r.orgao) || '—'}</td>
+      <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
       <td>${esc(r.data_fatal)}</td>
       <td><span class="badge ${r.situacao==='Pendente'?'pendente':'execucao'}">${esc(r.situacao)}</span></td>
       <td><span class="badge atraso">${esc(r.dias_atraso)}d</span></td>
@@ -1746,7 +2321,7 @@ function upcomingRow(r){
     <td>${esc(r.tipo)}</td>
     <td>${esc(r.responsavel)}</td>
     <td>${esc(r.processo) || '—'}</td>
-    <td>${esc(r.orgao) || '—'}</td>
+    <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
     <td>${esc(r.data_fatal)}</td>
     <td><span class="badge ${r.situacao==='Pendente'?'pendente':'execucao'}">${esc(r.situacao)}</span></td>
     <td><span class="badge pendente">${esc(r.dias_restantes)}d</span></td>
@@ -1770,7 +2345,7 @@ function overdueExecRow(r){
       <td>${esc(r.tipo)}</td>
       <td>${esc(r.responsavel)}</td>
       <td>${esc(r.processo) || '—'}</td>
-      <td>${esc(r.orgao) || '—'}</td>
+      <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
       <td>${esc(r.data_fatal)}</td>
       <td><span class="badge execucao">${esc(r.situacao)}</span></td>
       <td><span class="badge atraso">${esc(r.dias_atraso)}d</span></td>
@@ -1813,7 +2388,7 @@ function upcomingExecRow(r){
     <td>${esc(r.tipo)}</td>
     <td>${esc(r.responsavel)}</td>
     <td>${esc(r.processo) || '—'}</td>
-    <td>${esc(r.orgao) || '—'}</td>
+    <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
     <td>${esc(r.data_fatal)}</td>
     <td><span class="badge execucao">${esc(r.situacao)}</span></td>
     <td><span class="badge pendente">${esc(r.dias_restantes)}d</span></td>
@@ -1838,7 +2413,7 @@ function overdueRevisaoRow(r){
       <td>${esc(r.tipo)}</td>
       <td>${esc(r.responsavel)}</td>
       <td>${esc(r.processo) || '—'}</td>
-      <td>${esc(r.orgao) || '—'}</td>
+      <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
       <td>${esc(r.data_fatal)}</td>
       <td><span class="badge revisao">${esc(r.situacao)}</span></td>
       <td><span class="badge atraso">${esc(r.dias_atraso)}d</span></td>
@@ -1879,7 +2454,7 @@ function upcomingRevisaoRow(r){
     <td>${esc(r.tipo)}</td>
     <td>${esc(r.responsavel)}</td>
     <td>${esc(r.processo) || '—'}</td>
-    <td>${esc(r.orgao) || '—'}</td>
+    <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
     <td>${esc(r.data_fatal)}</td>
     <td><span class="badge revisao">${esc(r.situacao)}</span></td>
     <td><span class="badge pendente">${esc(r.dias_restantes)}d</span></td>
@@ -1894,9 +2469,8 @@ document.getElementById('cardRevisaoProximo').style.display = emRevisao.upcoming
 
 <script>
 /**
- * "Tarefas remarcadas": tarefas cuja data prevista ou data fatal mudou de um
- * envio da planilha de Tarefas para o seguinte (ver processar_remarcacoes no
- * back-end). Filtra pelo ano em que a mudança foi percebida.
+ * "Tarefas remarcadas": tarefas cuja data prevista ou data fatal mudou entre
+ * duas sincronizações com o ProJuris (ver painel_calculo._remarcacoes no back-end). Filtra pelo ano em que a mudança foi percebida.
  */
 function renderizarRemarcacoes() {
   const dados = REMARCACOES || { eventos: [] };
@@ -1904,14 +2478,14 @@ function renderizarRemarcacoes() {
   const tarefasUnicas = new Set(eventos.map(e => e.identificador));
 
   document.getElementById('anoRemarcadas').textContent = anoSelecionado;
-  document.getElementById('countRemarcadas').textContent = tarefasUnicas.size.toLocaleString('pt-BR');
+  document.getElementById('countRemarcadas').textContent = `${tarefasUnicas.size.toLocaleString('pt-BR')} tarefas · ${eventos.length.toLocaleString('pt-BR')} remarcações`;
   document.getElementById('infoRemarcadas').innerHTML = dados.erro
     ? `<b>Não foi possível carregar as tarefas remarcadas</b> (${esc(dados.erro)}). Se a API acabou de ser atualizada, ela precisa ser reiniciada para ler o código novo.`
-    : (dados.planilhas_comparadas || 0) < 2
-    ? 'Nenhuma remarcação registrada ainda. A partir de agora, cada mudança de data prevista ou fatal é registrada automaticamente na sincronização diária com o ProJuris.'
-    : `Comparação entre as <b>${dados.planilhas_comparadas}</b> planilhas de Tarefas enviadas desde <b>${esc(dados.acompanhamento_desde)}</b> (a mais recente é de ${esc(dados.ultima_comparacao)}). ` +
-      `Conta como remarcada a tarefa ainda em aberto cuja <b>data prevista ou data fatal</b> mudou de um envio para o seguinte. ` +
-      `O Projuris não exporta o histórico de datas, então uma mudança só é percebida no envio seguinte — quanto mais frequente a atualização, mais completo o número.`;
+    : !(dados.total_eventos > 0)
+    ? 'Nenhuma remarcação registrada ainda. Cada mudança de data prevista ou fatal é registrada automaticamente na sincronização diária com o ProJuris.'
+    : `Acompanhamento desde <b>${esc(dados.acompanhamento_desde)}</b> (última remarcação percebida em ${esc(dados.ultima_comparacao)}). ` +
+      `Conta como remarcada a tarefa ainda em aberto cuja <b>data prevista ou data fatal</b> mudou desde a sincronização anterior com o ProJuris (todo dia de manhã, ou pelo botão "Atualizar agora"). ` +
+      `Uma mesma tarefa pode ser remarcada mais de uma vez — por isso há mais remarcações que tarefas.`;
 
   const adiamentos = eventos.filter(e => e.dias > 0);
   const adiamentoMedio = adiamentos.length ? Math.round(adiamentos.reduce((a, e) => a + e.dias, 0) / adiamentos.length) : 0;
@@ -1937,7 +2511,7 @@ function renderizarRemarcacoes() {
   const porTipo = {};
   eventos.forEach(e => {
     pessoas(e.responsavel).forEach(n => { porResp[n] = (porResp[n] || 0) + 1; });
-    const tipo = e.tipo || 'Sem tipo';
+    const tipo = e.tipo ? familiaTipo(e.tipo) : 'Sem tipo';
     porTipo[tipo] = (porTipo[tipo] || 0) + 1;
   });
   const rankResp = Object.entries(porResp).sort((a, b) => b[1] - a[1]).slice(0, 10);
@@ -1985,8 +2559,70 @@ function renderizarRemarcacoes() {
   selResp.onchange = aplicar;
 }
 
+const FAIXAS_PARADOS = ['90 a 120 dias', '4 a 12 meses', 'Mais de 1 ano', 'Sem andamento registrado'];
+const EXPLICA_FAIXA = {
+  '90 a 120 dias': 'Acabaram de parar — é aqui que vale agir primeiro.',
+  '4 a 12 meses': 'Parados há mais tempo: confira se há prazo ou providência pendente.',
+  'Mais de 1 ano': 'Sem andamento há mais de um ano: muitos provavelmente já terminaram e só não foram arquivados no ProJuris — vale revisar o cadastro.',
+  'Sem andamento registrado': 'Nunca tiveram andamento no ProJuris (captura desligada ou cadastro incompleto).',
+  'Todos': 'Todos os processos parados, de todas as faixas.',
+};
+let FAIXA_PARADOS = '90 a 120 dias';   // padrão: os que acabaram de parar (pedido do cliente)
+let PARADOS_ATUAL = [];
+
+/** Lista única de parados (o servidor novo manda "todos"; o antigo, recentes + crônicos). */
+function todosParados() {
+  if (!STALLED) return [];
+  if (STALLED.todos && STALLED.todos.lista) return STALLED.todos.lista;
+  return [].concat((STALLED.recentes && STALLED.recentes.lista) || [], (STALLED.cronicos && STALLED.cronicos.lista) || [])
+    .map(p => Object.assign({ faixa: p.dias_parado == null ? 'Sem andamento registrado' : p.dias_parado <= 120 ? '90 a 120 dias' : p.dias_parado <= 365 ? '4 a 12 meses' : 'Mais de 1 ano' }, p));
+}
+
+/** Contagens de um grupo de parados (mesmo formato que o servidor mandava por bloco). */
+function blocoParados(lista) {
+  const conta = (f) => { const c = {}; lista.forEach(p => f(p).forEach(k => { c[k] = (c[k] || 0) + 1; })); return c; };
+  const topo = (c, n) => Object.fromEntries(Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, n));
+  return {
+    total: lista.length, lista,
+    situacao_counts: conta(p => [p.situacao || 'Não informado']),
+    area_counts: conta(p => [p.area || 'Não informado']),
+    orgao_counts: topo(conta(p => [orgaoCurto(p.orgao) || 'Não informado']), 8),
+    resp_counts: conta(p => String(p.responsavel || '').split(/\s*[|,]\s*/).filter(Boolean)),
+    polo_counts: conta(p => [p.polo || 'Não identificado']),
+  };
+}
+
+/** Ajusta STALLED para o resto do painel (Apresentação, manchete) continuar funcionando. */
+function prepararParados() {
+  const todos = todosParados();
+  STALLED.recentes = blocoParados(todos.filter(p => p.faixa === '90 a 120 dias'));
+  STALLED.cronicos = blocoParados(todos.filter(p => p.faixa === '4 a 12 meses' || p.faixa === 'Mais de 1 ano'));
+  STALLED.faixas = STALLED.faixas || Object.fromEntries(FAIXAS_PARADOS.map(f => [f, todos.filter(p => p.faixa === f).length]));
+}
+
 function renderizarProcessosParados() {
-  renderizarBlocoParados(STALLED.recentes, '');
+  const todos = todosParados();
+  const faixas = STALLED.faixas || {};
+  const opcoes = FAIXAS_PARADOS.concat(['Todos']);
+  document.getElementById('faixasParados').innerHTML = opcoes.map(f => {
+    const n = f === 'Todos' ? todos.length : (faixas[f] || 0);
+    return `<button class="tab-btn${f === FAIXA_PARADOS ? ' active' : ''}" type="button" data-faixa="${esc(f)}">${esc(f)} <b>${fmtNum(n)}</b></button>`;
+  }).join('');
+  document.querySelectorAll('#faixasParados .tab-btn').forEach(btn => {
+    btn.onclick = () => { FAIXA_PARADOS = btn.dataset.faixa; renderizarProcessosParados(); animarGraficosDo(document.getElementById('painel-parados')); };
+  });
+  document.getElementById('notaFaixaParados').textContent = EXPLICA_FAIXA[FAIXA_PARADOS] || '';
+  PARADOS_ATUAL = FAIXA_PARADOS === 'Todos' ? todos : todos.filter(p => p.faixa === FAIXA_PARADOS);
+  renderizarBlocoParados(blocoParados(PARADOS_ATUAL), '');
+
+  // Gráfico com todas as faixas (sempre completo)
+  const rotulos = FAIXAS_PARADOS.filter(f => faixas[f]);
+  setBarHeight('stalledFaixaChart', rotulos.length);
+  criarGrafico('stalledFaixaChart', {
+    type: 'bar', manterOrdem: true,
+    data: { labels: rotulos, datasets: [{ data: rotulos.map(f => faixas[f]), backgroundColor: rotulos.map(f => f === FAIXA_PARADOS ? COLORS.serie : COLORS.neutro), borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } },
+  });
 }
 
 /**
@@ -2002,7 +2638,9 @@ function renderizarBlocoParados(dados, sufixo) {
 
   // ===== KPIs =====
   const stKpis = [
-    {label:'Processos parados', value: dados.total, cls:'red'},
+    {label:'Processos parados — ' + (FAIXA_PARADOS === 'Todos' ? 'todas as faixas' : FAIXA_PARADOS.toLowerCase()), value: dados.total, cls:'red'},
+    {label:'Cliente como autor (prioridade)', value: dados.polo_counts['Polo Ativo (Autor)'] || 0, cls:'amber'},
+    {label:'Cliente como réu', value: dados.polo_counts['Polo Passivo (Réu)'] || 0, cls:'neutral'},
   ];
   el('kpiGridStalled').innerHTML = stKpis.map((k, i) => `
     <div class="kpi ${k.cls}">
@@ -2017,6 +2655,8 @@ function renderizarBlocoParados(dados, sufixo) {
 
   // ===== Área bar =====
   const stAreaLabels = Object.keys(dados.area_counts);
+  const nEstimadaParados = dados.lista.filter(p => p.area_estimada).length;
+  el('notaAreaParados').textContent = nEstimadaParados ? `${fmtNum(nEstimadaParados)} com área estimada pela Justiça/vara (o cadastro não tinha a área).` : '';
   setBarHeight('stalledAreaChart' + sufixo, stAreaLabels.length);
   criarGrafico('stalledAreaChart' + sufixo, {
     type:'bar',
@@ -2024,8 +2664,10 @@ function renderizarBlocoParados(dados, sufixo) {
     options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
   });
 
-  // ===== Responsável bar =====
-  const stRespLabels = Object.keys(dados.resp_counts);
+  // ===== Responsável bar (só pessoas; grupos de trabalho ficam numa nota) =====
+  const grupos = Object.entries(dados.resp_counts).filter(([n]) => ehGrupoTrabalho(n)).sort((a, b) => b[1] - a[1]);
+  el('notaRespParados').textContent = grupos.length ? 'Também atribuídos a grupos de trabalho: ' + grupos.map(([n, v]) => `${n} (${fmtNum(v)})`).join(', ') + '.' : '';
+  const stRespLabels = Object.keys(dados.resp_counts).filter(n => !ehGrupoTrabalho(n));
   setBarHeight('stalledRespChart' + sufixo, stRespLabels.length);
   criarGrafico('stalledRespChart' + sufixo, {
     type:'bar',
@@ -2040,23 +2682,6 @@ function renderizarBlocoParados(dados, sufixo) {
     type:'bar',
     data:{labels: stOrgaoLabels, datasets:[{data: stOrgaoLabels.map(o=>dados.orgao_counts[o]), backgroundColor:COLORS.serie, borderRadius:5}]},
     options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
-  });
-
-  // ===== Polo no processo (Autor x Réu) =====
-  const POLO_COLORS = {
-    'Polo Ativo (Autor)': COLORS.serie,
-    'Polo Passivo (Réu)': COLORS.neutro,
-    'Misto': COLORS.bronze,
-    'Não identificado': COLORS.neutroEscuro,
-  };
-  const poloLabels = Object.keys(dados.polo_counts);
-  criarGrafico('stalledPoloChart' + sufixo, {
-    type:'doughnut',
-    data:{
-      labels: poloLabels,
-      datasets:[{data: poloLabels.map(l=>dados.polo_counts[l]), backgroundColor: poloLabels.map(l=>POLO_COLORS[l]||COLORS.gray), borderWidth:2, borderColor:COLORS.recorte}]
-    },
-    options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
   });
 
   // Caixa explicando a prioridade — dinâmica, cobre TODAS as categorias de
@@ -2085,7 +2710,7 @@ function renderizarBlocoParados(dados, sufixo) {
     {
       chave: 'Não identificado', cor: '#8a837d',
       corFundo: 'rgba(107,101,96,.10)', corBorda: 'rgba(107,101,96,.35)',
-      texto: '<b>Não identificado</b> — a planilha do Projuris não deixou claro se o escritório representa o autor ou o réu nesse processo. Vale checar o cadastro pra não perder esse prazo de vista.',
+      texto: '<b>Não identificado</b> — o cadastro do ProJuris não deixa claro se o escritório representa o autor ou o réu nesse processo. Vale checar o cadastro pra não perder esse prazo de vista.',
     },
   ];
   el('poloPriorityBox').innerHTML = polosPrioridade.map(p => {
@@ -2112,12 +2737,12 @@ function renderizarBlocoParados(dados, sufixo) {
         <td>${esc(r.processo) || '—'}</td>
         <td>${esc(r.representando) || '—'}</td>
         <td>${esc(r.assunto) || '—'}</td>
-        <td>${esc(r.orgao) || '—'}</td>
-        <td>${esc(r.area) || '—'}</td>
-        <td><span class="badge ${r.situacao==='Ativo'?'execucao':'pendente'}">${esc(r.situacao)}</span></td>
+        <td title="${esc(r.orgao)}">${esc(orgaoCurto(r.orgao)) || '—'}</td>
+        <td>${esc(r.area) || '—'}${r.area_estimada ? ' <span class="estimada" title="Área estimada pela Justiça/vara">*</span>' : ''}</td>
+        <td>${r.situacao ? `<span class="badge ${r.situacao==='Ativo'?'execucao':'pendente'}">${esc(r.situacao)}</span>` : '—'}</td>
         <td>${esc(r.responsavel) || '—'}</td>
-        <td>${esc(r.data_mov) || '—'}</td>
-        <td><span class="badge atraso">${esc(r.dias_parado ?? '—')}d</span></td>
+        <td>${esc(dataBR(r.data_mov)) || '—'}</td>
+        <td>${r.dias_parado == null ? '<span class="badge pendente">sem andamento</span>' : `<span class="badge atraso">${fmtNum(r.dias_parado)}d</span>`}</td>
         ${sufixo === 'Cronico' ? `<td>${r.idade_processo_anos !== null ? esc(r.idade_processo_anos) + ' anos' : '—'}</td>` : ''}
       </tr>
     `;
@@ -2167,10 +2792,10 @@ function renderizarBlocoParados(dados, sufixo) {
     });
     stalledPager.setData(filtered);
   }
-  el('searchStalled').addEventListener('input', applyStalledFilters);
-  stSelResp.addEventListener('change', applyStalledFilters);
-  stSelSit.addEventListener('change', applyStalledFilters);
-  stSelPolo.addEventListener('change', applyStalledFilters);
+  el('searchStalled').oninput = applyStalledFilters;
+  stSelResp.onchange = applyStalledFilters;
+  stSelSit.onchange = applyStalledFilters;
+  stSelPolo.onchange = applyStalledFilters;
 }
 </script>
 
@@ -2178,77 +2803,28 @@ function renderizarBlocoParados(dados, sufixo) {
 function renderizarIndicadores() {
 
 // ===== Polo no processo (produção geral) =====
-const POLO_COLORS_IND = {
-  'Polo Ativo (Autor)': COLORS.serie,
-  'Polo Passivo (Réu)': COLORS.neutro,
-  'Misto': COLORS.bronze,
-  'Não identificado': COLORS.neutroEscuro,
-};
-const poloIndLabels = Object.keys(INDICADORES.polo_counts);
-criarGrafico('indicadoresPoloChart', {
-  type:'doughnut',
-  data:{
-    labels: poloIndLabels,
-    datasets:[{data: poloIndLabels.map(l=>INDICADORES.polo_counts[l]), backgroundColor: poloIndLabels.map(l=>POLO_COLORS_IND[l]||COLORS.gray), borderWidth:2, borderColor:COLORS.recorte}]
-  },
-  options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
-});
+const polosInd = INDICADORES.polo_counts || {};
+const idInd = ['Polo Ativo (Autor)', 'Polo Passivo (Réu)', 'Misto'].reduce((t, k) => t + (polosInd[k] || 0), 0);
+document.getElementById('notaPoloInd').textContent = idInd
+  ? `Entre as tarefas com polo identificado, ${fmtPct(polosInd['Polo Ativo (Autor)'] || 0, idInd)} são de processos em que o cliente é autor.`
+  : '';
+graficoCategorias('indicadoresPoloChart', polosInd, CORES_POLO, ORDEM_POLO);
 
-// ===== Área do direito =====
-const areaDireitoLabels = Object.keys(INDICADORES.area_direito_counts);
+// ===== Assuntos mais frequentes (já padronizados no servidor) =====
+const assuntos = INDICADORES.assunto_counts || INDICADORES.area_direito_counts || {};
+const areaDireitoLabels = Object.keys(assuntos);
 setBarHeight('areaDireitoChart', areaDireitoLabels.length);
 criarGrafico('areaDireitoChart', {
   type:'bar',
-  data:{labels: areaDireitoLabels, datasets:[{data: areaDireitoLabels.map(a=>INDICADORES.area_direito_counts[a]), backgroundColor:COLORS.serie, borderRadius:5}]},
-  options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
-});
-
-// ===== Processos novos no ano (a partir da planilha de Processos) =====
-// Fonte: PROCESSOS.lista — um item por processo, com "data_distribuicao" no
-// formato dd/mm/aaaa. Diferente de INDICADORES (que já vem pronto por ano,
-// de respTarefas.indicadores_por_ano), a planilha de Processos é carregada
-// inteira de uma vez só, então o filtro por anoSelecionado é feito aqui —
-// assim os três (contador, rank de meses, rank de tipos) se mantêm
-// consistentes com o ano escolhido no topo da página, e crescem sozinhos
-// conforme o cliente for subindo planilhas de Processos mais recentes.
-// "ano_ajuizamento" vem do ano do número CNJ (a "Data distribuição" do Projuris
-// vem vazia na maioria dos processos — ver _ano_e_tipo_de_entrada no back-end).
-const processosDoAno = ((PROCESSOS && PROCESSOS.lista) || []).filter(p => p.ano_ajuizamento === anoSelecionado);
-document.getElementById('anoProcessosNovos').textContent = anoSelecionado;
-document.getElementById('anoProcessosNovosTipo').textContent = anoSelecionado;
-document.getElementById('countProcessosNovos').textContent = processosDoAno.length.toLocaleString('pt-BR');
-
-// --- Mês a mês, em ordem do calendário (mês de entrada do processo no escritório) ---
-const contagemProcessosPorMes = new Array(12).fill(0);
-processosDoAno.forEach(p => {
-  const mes = mesDaDataNoAno(p.data_entrada, anoSelecionado);
-  if (mes !== null) contagemProcessosPorMes[mes]++;
-});
-graficoMesAMes('processosNovosMesChart', anoSelecionado, contagemProcessosPorMes, 'Processos novos');
-
-// --- Rank por tipo de processo (Área do direito), do mais pro menos frequente ---
-const contagemProcessosPorTipo = {};
-processosDoAno.forEach(p => {
-  const tipo = p.area || 'Não informado';
-  contagemProcessosPorTipo[tipo] = (contagemProcessosPorTipo[tipo] || 0) + 1;
-});
-const rankTiposProcessos = Object.entries(contagemProcessosPorTipo).sort((a, b) => b[1] - a[1]).slice(0, 12);
-setBarHeight('processosNovosTipoChart', rankTiposProcessos.length);
-criarGrafico('processosNovosTipoChart', {
-  type:'bar',
-  data:{labels: rankTiposProcessos.map(e => e[0]), datasets:[{data: rankTiposProcessos.map(e => e[1]), backgroundColor:COLORS.serie, borderRadius:5}]},
+  data:{labels: areaDireitoLabels, datasets:[{data: areaDireitoLabels.map(a=>assuntos[a]), backgroundColor:COLORS.serie, borderRadius:5}]},
   options:{indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}}
 });
 
 // ===== Autoatribuídas x Delegadas =====
-criarGrafico('delegacaoChart', {
-  type:'doughnut',
-  data:{
-    labels:['Autoatribuídas', 'Delegadas para outra pessoa'],
-    datasets:[{data:[INDICADORES.autoatribuidas, INDICADORES.delegadas], backgroundColor:[COLORS.serie, COLORS.neutro], borderWidth:2, borderColor:COLORS.recorte}]
-  },
-  options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
-});
+const semCriador = (DATA.total || 0) - (INDICADORES.autoatribuidas || 0) - (INDICADORES.delegadas || 0);
+if (semCriador > 0) document.getElementById('notaDelegacao').textContent += ` ${fmtNum(semCriador)} tarefa(s) sem registro de quem criou ficam de fora.`;
+graficoCategorias('delegacaoChart', { 'Autoatribuídas': INDICADORES.autoatribuidas || 0, 'Delegadas para outra pessoa': INDICADORES.delegadas || 0 },
+  { 'Autoatribuídas': COLORS.serie, 'Delegadas para outra pessoa': COLORS.neutro }, ['Autoatribuídas', 'Delegadas para outra pessoa']);
 }
 </script>
 
@@ -2281,16 +2857,8 @@ criarGrafico('taskTypeChart', {
   }
 });
 
-// ===== Doughnut geral =====
-const ttCatLabels = Object.keys(TASKTYPE.cat_counts);
-criarGrafico('taskTypeDoughnut', {
-  type:'doughnut',
-  data:{
-    labels: ttCatLabels,
-    datasets:[{data: ttCatLabels.map(l=>TASKTYPE.cat_counts[l]), backgroundColor:[COLORS.serie, COLORS.neutro, COLORS.neutroEscuro], borderWidth:2, borderColor:COLORS.recorte}]
-  },
-  options:{responsive:true, plugins:{legend:{position:'bottom', labels:{boxWidth:12}}}, cutout:'62%'}
-});
+// ===== Categorias (barras com %) =====
+graficoCategorias('taskTypeDoughnut', TASKTYPE.cat_counts, { 'Processual': COLORS.serie, 'Atendimento/Administrativa': COLORS.neutro, 'Outras (sem vínculo)': COLORS.neutroEscuro });
 }
 </script>
 
@@ -2324,8 +2892,9 @@ function taskListRow(r){
   `;
 }
 const taskListPager = makePaginatedTable('taskListTable', taskListRow, 15);
-taskListPager.setData(TASKLIST);
-document.getElementById('countTaskList').textContent = TASKLIST.length.toLocaleString('pt-BR');
+const tarefasAnoInicial = TASKLIST.filter(r => r.ano === anoSelecionado);
+taskListPager.setData(tarefasAnoInicial);
+document.getElementById('countTaskList').textContent = tarefasAnoInicial.length.toLocaleString('pt-BR');
 
 const tlRespSet = [...new Set(TASKLIST.map(r=>r.responsavel).filter(Boolean))].sort();
 const tlSelResp = document.getElementById('filterRespTaskList');
@@ -2359,6 +2928,7 @@ tlAnoSet.forEach(a => {
   opt.value = a; opt.textContent = a;
   tlSelAno.appendChild(opt);
 });
+tlSelAno.value = String(anoSelecionado);
 
 function applyTaskListFilters(){
   const q = document.getElementById('searchTaskList').value.toLowerCase();
@@ -2377,11 +2947,11 @@ function applyTaskListFilters(){
   taskListPager.setData(filtered);
   document.getElementById('countTaskList').textContent = filtered.length.toLocaleString('pt-BR');
 }
-document.getElementById('searchTaskList').addEventListener('input', applyTaskListFilters);
-tlSelResp.addEventListener('change', applyTaskListFilters);
-tlSelCat.addEventListener('change', applyTaskListFilters);
-tlSelAno.addEventListener('change', applyTaskListFilters);
-tlSelSit.addEventListener('change', applyTaskListFilters);
+document.getElementById('searchTaskList').oninput = applyTaskListFilters;
+tlSelResp.onchange = applyTaskListFilters;
+tlSelCat.onchange = applyTaskListFilters;
+tlSelAno.onchange = applyTaskListFilters;
+tlSelSit.onchange = applyTaskListFilters;
 }
 </script>
 
@@ -2390,12 +2960,14 @@ tlSelSit.addEventListener('change', applyTaskListFilters);
 <div class="tab-panel" id="painel-processos">
 <h1 id="section-processos" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg> Processos</h1>
 <div class="subtitle">Cadastro geral de processos — assunto, justiça, área, datas, valor da causa e quem representamos em cada um.</div>
+<div class="manchete" id="mancheteProcessos"></div>
 
 <div class="kpi-grid" id="kpiGridProcessos"></div>
 
 <div class="grid3">
   <div class="card">
     <h2><span class="dot" style="background:var(--red)"></span>Situação dos processos</h2>
+    <div class="nota-grafico">Situação como está no cadastro do ProJuris.</div>
     <div class="progress-list" id="processosSituacaoLista"></div>
   </div>
   <div class="card">
@@ -2407,17 +2979,19 @@ tlSelSit.addEventListener('change', applyTaskListFilters);
 <div class="grid3">
   <div class="card">
     <h2><span class="dot" style="background:var(--purple)"></span>Área do direito</h2>
+    <div class="nota-grafico" id="notaAreaProcessos"></div>
     <div class="chart-wrap" id="processosAreaChartWrap"><canvas id="processosAreaChart"></canvas></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--amber)"></span>Estado (top 10)</h2>
-    <div class="chart-wrap" id="processosEstadoChartWrap"><canvas id="processosEstadoChart"></canvas></div>
+    <h2><span class="dot" style="background:var(--amber)"></span>Os "Ativos" estão andando?</h2>
+    <div class="nota-grafico">Processos com situação "Ativo", pelo tempo desde o último andamento. Quem está há mais de 1 ano sem andamento provavelmente já terminou e só não foi arquivado no ProJuris.</div>
+    <div class="chart-wrap" id="processosMovimentoChartWrap"><canvas id="processosMovimentoChart"></canvas></div>
   </div>
 </div>
 
 
 <div class="card full" style="margin-bottom:32px;">
-  <h2><span class="dot" style="background:var(--amber)"></span>Mapa por estado — passe o mouse para ver o total, clique para ver as cidades</h2>
+  <h2><span class="dot" style="background:var(--amber)"></span>Onde estão os processos — passe o mouse num estado para ver o total, clique para ver as cidades dele</h2>
   <div class="mapa-processos-layout">
     <div class="mapa-brasil-wrap" id="mapaBrasilProcessosWrap">
 <svg version="1.1" id="mapaBrasilProcessos" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px" width="450px" height="460px" viewBox="0 0 450 460" enable-background="new 0 0 450 460" xml:space="preserve">
@@ -2734,10 +3308,14 @@ tlSelSit.addEventListener('change', applyTaskListFilters);
       </a>
     </g>
   </svg>
+      <div class="mapa-legenda" id="mapaLegenda"></div>
     </div>
     <div class="mapa-processos-cidades">
-      <div id="mapaCidadesTitulo" style="font-size:15px; color:var(--text); font-weight:700; margin-bottom:10px;">Clique em um estado no mapa</div>
+      <div id="mapaCidadesTitulo" style="font-size:20px; color:var(--text); font-weight:700; margin-bottom:10px;"></div>
+      <div class="det-chips" id="mapaEstadoChips"></div>
+      <div style="font-size:13px; color:var(--muted); font-weight:600; margin:4px 0 2px;">Cidades com mais processos <span style="font-weight:400;">— clique numa barra para ver a lista</span></div>
       <div class="chart-wrap" id="mapaCidadesChartWrap" style="height:320px;"><canvas id="mapaCidadesChart"></canvas></div>
+      <div id="mapaCidadesNota" style="font-size:12px; color:var(--muted); margin-top:6px;"></div>
     </div>
   </div>
 </div>
@@ -2750,7 +3328,8 @@ tlSelSit.addEventListener('change', applyTaskListFilters);
   </div>
   <div class="card">
     <h2><span class="dot" style="background:var(--red)"></span>Polo no processo — quem estamos representando</h2>
-    <canvas id="processosPoloChart"></canvas>
+    <div class="nota-grafico" id="notaPoloProcessos"></div>
+    <div class="chart-wrap" id="processosPoloChartWrap"><canvas id="processosPoloChart"></canvas></div>
   </div>
 </div>
 
@@ -2766,7 +3345,7 @@ tlSelSit.addEventListener('change', applyTaskListFilters);
   <div class="table-wrap" style="max-height:520px;">
     <table id="processosTable">
       <thead>
-        <tr><th>Polo</th><th>Processo</th><th>Cliente</th><th>Assunto</th><th>Situação</th><th>Justiça</th><th>Área</th><th>Estado/Cidade</th><th>Distribuição</th><th>Valor da causa</th><th>Último andamento</th></tr>
+        <tr><th>Polo</th><th>Processo</th><th>Cliente</th><th>Assunto</th><th>Situação</th><th>Justiça</th><th>Área</th><th>Estado/Cidade</th><th>Valor da causa</th><th>Último andamento</th></tr>
       </thead>
       <tbody></tbody>
     </table>
@@ -2793,15 +3372,22 @@ function renderizarProcessos() {
   const poloAtivoN = dados.polo_counts['Polo Ativo (Autor)'] || 0;
   const percPoloAtivoProcessos = dados.total ? Math.round((poloAtivoN / dados.total) * 100) : 0;
 
+  const movimento = dados.faixa_movimento_ativos || {};
+  const emMovimento = movimento['Em movimento (até 90 dias)'];
+  const identificados = dados.polo_identificados || (dados.total - (dados.polo_counts['Não identificado'] || 0));
+  const pctAutor = dados.pct_autor_identificados != null ? dados.pct_autor_identificados : (identificados ? Math.round(poloAtivoN / identificados * 100) : 0);
   const kpisProcessos = [
-    { label: 'Total de processos', value: dados.total, cls: 'accent' },
-    { label: 'Ativos', value: totalAtivos, cls: 'green' },
-    { label: 'Em polo ativo (Autor)', valorFormatado: percPoloAtivoProcessos + '%', cls: 'red' },
+    { label: 'Total de processos', value: dados.total, cls: 'accent', sub: 'no cadastro do ProJuris' },
+    { label: 'Ativos', value: totalAtivos, cls: 'green', sub: emMovimento != null ? `${fmtNum(emMovimento)} com andamento nos últimos 90 dias` : '' },
+    { label: 'Cliente como autor', valorFormatado: pctAutor + '%', cls: 'accent', sub: `entre ${fmtNum(identificados)} processos com polo identificado` },
+    { label: 'Valor da causa típico (mediana)', valorFormatado: dados.valor_mediana != null ? fmtMoedaProcessos(dados.valor_mediana) : '—', cls: 'neutral',
+      sub: dados.valor_qtd_validos ? `${fmtNum(dados.valor_qtd_validos)} processos com valor válido` : '' },
   ];
   document.getElementById('kpiGridProcessos').innerHTML = kpisProcessos.map((k, i) => `
     <div class="kpi ${k.cls}">
       <div class="label">${k.label}</div>
       <div class="value" id="kpiProcessosValor${i}">${k.valorFormatado || 0}</div>
+      ${k.sub ? `<div class="kpi-sub">${k.sub}</div>` : ''}
     </div>
   `).join('');
   // Só anima os KPIs que são números simples — valor em R$ e % ficam prontos direto,
@@ -2824,41 +3410,34 @@ function renderizarProcessos() {
 
   // ===== Área (bar) =====
   const areaLabels = Object.keys(dados.area_counts);
+  const estimadas = dados.area_estimada_counts || {};
+  const totalEstimadas = dados.area_estimada_total || 0;
+  document.getElementById('notaAreaProcessos').textContent = totalEstimadas
+    ? `${fmtNum(totalEstimadas)} processos (${fmtPct(totalEstimadas, dados.total)}) estão sem área no cadastro; para eles a área foi estimada pela Justiça, vara e assunto (parte clara da barra).`
+    : '';
   setBarHeight('processosAreaChart', areaLabels.length);
   criarGrafico('processosAreaChart', {
     type: 'bar',
-    data: { labels: areaLabels, datasets: [{ data: areaLabels.map(a => dados.area_counts[a]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
+    data: { labels: areaLabels, datasets: [
+      { label: 'Informada no cadastro', data: areaLabels.map(a => (dados.area_counts[a] || 0) - (estimadas[a] || 0)), backgroundColor: COLORS.serie, stack: 'a', borderRadius: 4 },
+      { label: 'Estimada', data: areaLabels.map(a => estimadas[a] || 0), backgroundColor: 'rgba(234,179,8,.38)', stack: 'a', borderRadius: 4 },
+    ] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: totalEstimadas > 0, position: 'bottom' } },
+      scales: { x: { stacked: true, grid: { color: COLORS.grade } }, y: { stacked: true, grid: { display: false } } } }
   });
 
   // ===== Estado (bar, top 10) =====
-  const estadoLabels = Object.entries(dados.estado_counts).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([nome]) => nome);
-  setBarHeight('processosEstadoChart', estadoLabels.length);
-  criarGrafico('processosEstadoChart', {
-    type: 'bar',
-    data: { labels: estadoLabels, datasets: [{ data: estadoLabels.map(e => dados.estado_counts[e]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
-    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
-  });
+  const ORDEM_MOVIMENTO = ['Em movimento (até 90 dias)', '90 a 120 dias', '4 a 12 meses', 'Mais de 1 ano', 'Sem andamento registrado'];
+  graficoCategorias('processosMovimentoChart', movimento,
+    { 'Em movimento (até 90 dias)': COLORS.green, '90 a 120 dias': COLORS.serie, '4 a 12 meses': COLORS.amber, 'Mais de 1 ano': COLORS.red, 'Sem andamento registrado': COLORS.neutroEscuro },
+    ORDEM_MOVIMENTO);
 
   // ===== Instância (lista de progresso) =====
   renderizarListaProgresso('processosInstanciaLista', dados.instancia_counts);
 
-  // ===== Polo no processo (Autor x Réu) =====
-  const POLO_COLORS_PROCESSOS = {
-    'Polo Ativo (Autor)': COLORS.serie,
-    'Polo Passivo (Réu)': COLORS.neutro,
-    'Misto': COLORS.bronze,
-    'Não identificado': COLORS.neutroEscuro,
-  };
-  const poloLabelsProcessos = Object.keys(dados.polo_counts);
-  criarGrafico('processosPoloChart', {
-    type: 'doughnut',
-    data: {
-      labels: poloLabelsProcessos,
-      datasets: [{ data: poloLabelsProcessos.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsProcessos.map(l => POLO_COLORS_PROCESSOS[l] || COLORS.gray), borderWidth: 2, borderColor:COLORS.recorte }]
-    },
-    options: { responsive: true, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } }, cutout: '62%' }
-  });
+  // ===== Polo no processo (barras com %) =====
+  document.getElementById('notaPoloProcessos').textContent = `Entre os ${fmtNum(identificados)} processos com polo identificado, o cliente é autor em ${pctAutor}%.`;
+  graficoCategorias('processosPoloChart', dados.polo_counts, CORES_POLO, ORDEM_POLO);
 
   // ===== Tabela de processos =====
   const POLO_BADGE_PROCESSOS = {
@@ -2876,9 +3455,8 @@ function renderizarProcessos() {
         <td style="max-width:260px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(p.assunto)}">${esc(p.assunto) || '—'}</td>
         <td>${esc(p.situacao) || '—'}</td>
         <td>${esc(p.justica) || '—'}</td>
-        <td>${esc(p.area) || '—'}</td>
+        <td>${esc(p.area) || '—'}${p.area_estimada ? ' <span class="estimada" title="Área estimada pela Justiça/vara/assunto — não está no cadastro">*</span>' : ''}</td>
         <td>${esc([p.estado, p.cidade].filter(Boolean).join(' / ')) || '—'}</td>
-        <td>${esc(p.data_distribuicao) || '—'}</td>
         <td>${p.valor_causa_suspeito ? `<span title="Valor fora do padrão — parece erro de digitação no Projuris." style="color:var(--red); cursor:help;">⚠️ ${fmtMoedaProcessos(p.valor_causa)}</span>` : fmtMoedaProcessos(p.valor_causa)}</td>
         <td>${esc(p.data_ultimo_andamento) || '—'}</td>
       </tr>
@@ -2921,11 +3499,11 @@ function renderizarProcessos() {
     });
     processosPager.setData(filtrado);
   }
-  inputBuscaProcessos.addEventListener('input', applyProcessosFilters);
-  selSitProcessos.addEventListener('change', applyProcessosFilters);
-  selJusticaProcessos.addEventListener('change', applyProcessosFilters);
-  selAreaProcessos.addEventListener('change', applyProcessosFilters);
-  selPoloProcessos.addEventListener('change', applyProcessosFilters);
+  inputBuscaProcessos.oninput = applyProcessosFilters;
+  selSitProcessos.onchange = applyProcessosFilters;
+  selJusticaProcessos.onchange = applyProcessosFilters;
+  selAreaProcessos.onchange = applyProcessosFilters;
+  selPoloProcessos.onchange = applyProcessosFilters;
 
   renderizarMapaProcessos();
 }
@@ -2955,95 +3533,96 @@ let estadoSelecionadoMapaProcessos = null;
  * UF) de acordo com PROCESSOS.estado_counts, liga o tooltip de hover e o
  * clique que abre o gráfico de cidades daquele estado ao lado.
  */
+const UF_SIGLA = {'Acre':'AC','Alagoas':'AL','Amapá':'AP','Amazonas':'AM','Bahia':'BA','Ceará':'CE','Distrito Federal':'DF','Espírito Santo':'ES','Goiás':'GO','Maranhão':'MA','Mato Grosso':'MT','Mato Grosso do Sul':'MS','Minas Gerais':'MG','Pará':'PA','Paraíba':'PB','Paraná':'PR','Pernambuco':'PE','Piauí':'PI','Rio de Janeiro':'RJ','Rio Grande do Norte':'RN','Rio Grande do Sul':'RS','Rondônia':'RO','Roraima':'RR','Santa Catarina':'SC','Sergipe':'SE','São Paulo':'SP','Tocantins':'TO'};
+let CIDADES_ESTADO_FILTRO = '';
+
+// Faixas de volume do mapa: um tom só (dourado), do mais apagado ao mais forte.
+// Faixas em vez de escala contínua porque o Maranhão sozinho tem ~90% dos processos —
+// numa escala proporcional, todo o resto ficaria com a mesma cor.
+const FAIXAS_MAPA = [
+  { min: 500, cor: '#facc15', rotulo: '500 ou mais' },
+  { min: 50, cor: '#ca9a0e', rotulo: '50 a 499' },
+  { min: 10, cor: '#8f6c12', rotulo: '10 a 49' },
+  { min: 1, cor: '#5c4714', rotulo: '1 a 9' },
+  { min: 0, cor: '#2a2b3d', rotulo: 'nenhum' },
+];
+const corFaixaMapa = (n) => FAIXAS_MAPA.find(f => n >= f.min).cor;
+
+/** Pinta o mapa por volume de processos, liga hover/clique e abre o estado com mais processos. */
 function renderizarMapaProcessos() {
-  const dados = PROCESSOS;
+  const lista = (PROCESSOS && PROCESSOS.lista) || [];
   const svgEl = document.getElementById('mapaBrasilProcessos');
   const tooltip = document.getElementById('mapaTooltipProcessos');
   if (!svgEl || !tooltip) return;
-
-  const entradasValidas = Object.entries(dados.estado_counts || {}).filter(([nome]) => nome !== 'Não informado');
-  const maxValor = entradasValidas.reduce((m, [, v]) => Math.max(m, v), 0) || 1;
-
-  const lookupEstado = {};
-  entradasValidas.forEach(([nome, valor]) => { lookupEstado[normalizarNomeEstadoMapa(nome)] = { nome, valor }; });
+  const porEstado = {};
+  lista.forEach(p => { if (p.estado) porEstado[normalizarNomeEstadoMapa(p.estado)] = { nome: p.estado, valor: ((porEstado[normalizarNomeEstadoMapa(p.estado)] || {}).valor || 0) + 1 }; });
+  const total = lista.length || 1;
 
   svgEl.querySelectorAll('a.estado').forEach(a => {
     const nomeSvg = a.getAttribute('name');
-    const info = lookupEstado[normalizarNomeEstadoMapa(nomeSvg)];
+    const info = porEstado[normalizarNomeEstadoMapa(nomeSvg)];
     const valor = info ? info.valor : 0;
-    // Destaque por presença, não por volume: o Maranhão sozinho concentra a
-    // maior parte dos processos, então numa escala proporcional ele "puxa" o
-    // degradê pra si e todo o resto do mapa fica com a mesma cor de quem não
-    // tem nenhum processo. Em vez disso, qualquer estado com processo (mesmo
-    // que só 1) recebe a cor cheia de destaque — só fica no tom neutro quem
-    // realmente não tem nenhum processo.
-    const cor = corMapaProcessos(valor > 0 ? 1 : 0);
-    a.querySelectorAll('path').forEach(p => { p.style.fill = cor; });
-    a.classList.toggle('selecionado', !!estadoSelecionadoMapaProcessos && normalizarNomeEstadoMapa(estadoSelecionadoMapaProcessos) === normalizarNomeEstadoMapa(nomeSvg));
-
-    // "dataset.mapaLigado" evita registrar os mesmos listeners de novo toda vez que
-    // o ano/período muda e renderizarProcessos() roda outra vez — o SVG em si nunca
-    // é recriado, só as cores e o estado "selecionado" mudam.
+    a.querySelectorAll('path').forEach(p => { p.style.fill = corFaixaMapa(valor); });
     if (!a.dataset.mapaLigado) {
       a.dataset.mapaLigado = '1';
       a.addEventListener('mouseenter', () => {
-        const atual = lookupEstado[normalizarNomeEstadoMapa(nomeSvg)];
+        const atual = porEstado[normalizarNomeEstadoMapa(nomeSvg)];
+        const v = atual ? atual.valor : 0;
         tooltip.style.display = 'block';
-        tooltip.innerHTML = `<b>${nomeSvg}</b><br>${(atual ? atual.valor : 0).toLocaleString('pt-BR')} processo(s)`;
+        tooltip.innerHTML = `<b>${esc(nomeSvg)}</b><br>${fmtNum(v)} processo(s) · ${(v / total * 100).toFixed(1).replace('.', ',')}% do total`;
       });
-      a.addEventListener('mousemove', (e) => {
-        tooltip.style.left = (e.clientX + 16) + 'px';
-        tooltip.style.top = (e.clientY + 16) + 'px';
-      });
+      a.addEventListener('mousemove', (e) => { tooltip.style.left = (e.clientX + 16) + 'px'; tooltip.style.top = (e.clientY + 16) + 'px'; });
       a.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
-      a.addEventListener('click', (e) => {
-        e.preventDefault();
-        selecionarEstadoMapaProcessos(nomeSvg);
-      });
+      a.addEventListener('click', (e) => { e.preventDefault(); selecionarEstadoMapaProcessos(nomeSvg); });
     }
   });
+  const leg = document.getElementById('mapaLegenda');
+  if (leg) leg.innerHTML = 'Processos por estado: ' + FAIXAS_MAPA.map(f => `<span><i style="background:${f.cor}"></i>${f.rotulo}</span>`).join('');
 
-  // Na primeira vez (nenhum estado escolhido ainda), abre direto no estado com
-  // mais processos, pra o painel de cidades não ficar vazio até alguém clicar.
-  const estadoParaMostrar = estadoSelecionadoMapaProcessos
-    || (entradasValidas.length ? entradasValidas.reduce((a, b) => (b[1] > a[1] ? b : a))[0] : null);
-  if (estadoParaMostrar) selecionarEstadoMapaProcessos(estadoParaMostrar);
+  const maior = Object.values(porEstado).sort((a, b) => b.valor - a.valor)[0];
+  const escolhido = estadoSelecionadoMapaProcessos && porEstado[normalizarNomeEstadoMapa(estadoSelecionadoMapaProcessos)]
+    ? estadoSelecionadoMapaProcessos : (maior ? maior.nome : null);
+  if (escolhido) selecionarEstadoMapaProcessos(escolhido);
 }
 
-/** Marca o estado escolhido no mapa e redesenha o gráfico de cidades daquele estado ao lado. */
+/** Painel ao lado do mapa: resumo do estado escolhido + ranking das cidades dele. */
 function selecionarEstadoMapaProcessos(nomeEstado) {
   estadoSelecionadoMapaProcessos = nomeEstado;
   const svgEl = document.getElementById('mapaBrasilProcessos');
-  if (svgEl) {
-    svgEl.querySelectorAll('a.estado').forEach(a => {
-      a.classList.toggle('selecionado', normalizarNomeEstadoMapa(a.getAttribute('name')) === normalizarNomeEstadoMapa(nomeEstado));
-    });
-  }
-
-  const nomeNormalizado = normalizarNomeEstadoMapa(nomeEstado);
-  const processosDoEstado = (PROCESSOS.lista || []).filter(p => normalizarNomeEstadoMapa(p.estado) === nomeNormalizado);
-  const cidadeCounts = {};
-  processosDoEstado.forEach(p => {
-    const cidade = p.cidade || 'Não informada';
-    cidadeCounts[cidade] = (cidadeCounts[cidade] || 0) + 1;
+  if (svgEl) svgEl.querySelectorAll('a.estado').forEach(a => {
+    a.classList.toggle('selecionado', normalizarNomeEstadoMapa(a.getAttribute('name')) === normalizarNomeEstadoMapa(nomeEstado));
   });
-  const cidadesOrdenadas = Object.entries(cidadeCounts).sort((a, b) => b[1] - a[1]).slice(0, 20);
+  const todos = (PROCESSOS && PROCESSOS.lista) || [];
+  const doEstado = todos.filter(p => normalizarNomeEstadoMapa(p.estado) === normalizarNomeEstadoMapa(nomeEstado));
+  CIDADES_ESTADO_FILTRO = doEstado.length ? doEstado[0].estado : nomeEstado;
+  const ativos = doEstado.filter(p => p.situacao === 'Ativo').length;
+  const autor = doEstado.filter(p => p.polo === 'Polo Ativo (Autor)').length;
+  const contagem = {};
+  let semCidade = 0;
+  doEstado.forEach(p => { if (p.cidade) contagem[p.cidade] = (contagem[p.cidade] || 0) + 1; else semCidade++; });
+  const ordenadas = Object.entries(contagem).sort((a, b) => b[1] - a[1]);
+  const top = ordenadas.slice(0, 12);
+  const resto = ordenadas.slice(12).reduce((s, [, v]) => s + v, 0);
 
-  const totalDoEstado = processosDoEstado.length;
-  document.getElementById('mapaCidadesTitulo').innerHTML =
-    `Cidades — <b>${nomeEstado}</b> (${totalDoEstado.toLocaleString('pt-BR')} processo${totalDoEstado === 1 ? '' : 's'})`;
+  document.getElementById('mapaCidadesTitulo').textContent = nomeEstado;
+  document.getElementById('mapaEstadoChips').innerHTML = [
+    ['Processos', fmtNum(doEstado.length)],
+    ['% do escritório', (todos.length ? (doEstado.length / todos.length * 100) : 0).toFixed(1).replace('.', ',') + '%'],
+    ['Ativos', fmtNum(ativos)],
+    ['Cliente autor', (() => { const idt = doEstado.filter(p => p.polo && p.polo !== 'Não identificado').length; return idt ? Math.round(autor / idt * 100) + '%' : '—'; })()],
+    ['Cidades', fmtNum(ordenadas.length)],
+  ].map(([r, v]) => `<div class="det-chip"><span>${r}</span><b>${v}</b></div>`).join('');
+  document.getElementById('mapaCidadesNota').textContent =
+    [resto ? `${fmtNum(resto)} processo(s) nas outras ${fmtNum(ordenadas.length - 12)} cidades.` : '',
+     semCidade ? `${fmtNum(semCidade)} processo(s) sem cidade no cadastro do ProJuris.` : ''].filter(Boolean).join(' ');
 
-  const labelsCidades = cidadesOrdenadas.map(([nome]) => nome);
-  setBarHeight('mapaCidadesChart', labelsCidades.length, 26, 320);
+  setBarHeight('mapaCidadesChart', Math.max(top.length, 1), 28, 200);
   criarGrafico('mapaCidadesChart', {
     type: 'bar',
-    data: { labels: labelsCidades, datasets: [{ data: cidadesOrdenadas.map(([, v]) => v), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    data: { labels: top.map(([c]) => c), datasets: [{ label: 'Processos', data: top.map(([, v]) => v), backgroundColor: COLORS.serie, borderRadius: 4, maxBarThickness: 22 }] },
     options: {
       indexAxis: 'y', responsive: true, maintainAspectRatio: false,
-      plugins: {
-        legend: { display: false },
-        tooltip: { callbacks: { label: (ctx) => ctx.parsed.x.toLocaleString('pt-BR') + ' processo(s)' } },
-      },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (ctx) => fmtNum(ctx.parsed.x) + ' processo(s)' } } },
       scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } },
     },
   });
@@ -3055,17 +3634,20 @@ function selecionarEstadoMapaProcessos(nomeEstado) {
 <div class="tab-panel" id="painel-clientes">
 <h1 id="section-clientes" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg> Clientes</h1>
 <div class="subtitle">Visão agregada por cliente, reunindo Processos, Processos Parados e Tarefas pelo nome de quem representamos. Não é um cadastro oficial do Projuris — os clientes são identificados só pelo nome, sem CPF/CNPJ.</div>
+<div class="manchete" id="mancheteClientes"></div>
 
 <div class="kpi-grid" id="kpiGridClientes"></div>
 
 <div class="grid3">
   <div class="card">
-    <h2><span class="dot" style="background:var(--purple)"></span>Área do direito</h2>
+    <h2><span class="dot" style="background:var(--purple)"></span>Clientes por área principal</h2>
+    <div class="nota-grafico">Área em que o cliente tem mais processos (estimada quando o cadastro não traz a área).</div>
     <div class="chart-wrap" id="clientesAreaChartWrap"><canvas id="clientesAreaChart"></canvas></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--red)"></span>Polo — quem estamos representando</h2>
-    <canvas id="clientesPoloChart"></canvas>
+    <h2><span class="dot" style="background:var(--red)"></span>Clientes por polo</h2>
+    <div class="nota-grafico">Se representamos o cliente mais vezes como autor ou como réu.</div>
+    <div class="chart-wrap" id="clientesPoloChartWrap"><canvas id="clientesPoloChart"></canvas></div>
   </div>
 </div>
 
@@ -3136,26 +3718,26 @@ function renderizarClientes() {
   const dados = CLIENTES;
 
   // ===== KPIs =====
+  // Tudo aqui conta CLIENTES (antes misturava pares cliente-processo, e o % não batia com a aba Processos).
   const poloAtivoN = dados.polo_counts['Polo Ativo (Autor)'] || 0;
   const poloPassivoN = dados.polo_counts['Polo Passivo (Réu)'] || 0;
-  const totalProcessosClientes = Object.values(dados.polo_counts).reduce((a, b) => a + b, 0);
-  const percAutorClientes = totalProcessosClientes ? Math.round((poloAtivoN / totalProcessosClientes) * 100) : 0;
-  const percReuClientes = totalProcessosClientes ? Math.round((poloPassivoN / totalProcessosClientes) * 100) : 0;
+  const clientesIdentificados = Object.entries(dados.polo_counts).filter(([k]) => k !== 'Não identificado').reduce((a, [, v]) => a + v, 0);
 
   // Cliente ativo = tem pelo menos um processo com situação "Ativo" no cadastro.
   const clienteAtivo = (c) => (c.processos || []).some(p => p.situacao === 'Ativo');
   const totalClientesAtivos = dados.lista.filter(clienteAtivo).length;
 
   const kpisClientes = [
-    { label: 'Clientes distintos', value: dados.total_clientes, cls: 'accent' },
-    { label: 'Clientes ativos (com processo ativo)', value: totalClientesAtivos, cls: 'green' },
-    { label: '% dos processos em que somos Autor', valorFormatado: percAutorClientes + '%', cls: 'red' },
-    { label: '% dos processos em que somos Réu', valorFormatado: percReuClientes + '%', cls: 'gray' },
+    { label: 'Clientes distintos', value: dados.total_clientes, cls: 'accent', sub: dados.clientes_unificados ? `${fmtNum(dados.clientes_unificados)} nomes repetidos no ProJuris foram somados ao mesmo cliente` : '' },
+    { label: 'Clientes ativos', value: totalClientesAtivos, cls: 'green', sub: 'com pelo menos um processo ativo' },
+    { label: 'Representamos como autor', value: poloAtivoN, cls: 'accent', sub: `${fmtPct(poloAtivoN, clientesIdentificados)} dos clientes com polo identificado` },
+    { label: 'Representamos como réu', value: poloPassivoN, cls: 'neutral', sub: `${fmtPct(poloPassivoN, clientesIdentificados)} dos clientes com polo identificado` },
   ];
   document.getElementById('kpiGridClientes').innerHTML = kpisClientes.map((k, i) => `
     <div class="kpi ${k.cls}">
       <div class="label">${k.label}</div>
       <div class="value" id="kpiClientesValor${i}">${k.valorFormatado || 0}</div>
+      ${k.sub ? `<div class="kpi-sub">${k.sub}</div>` : ''}
     </div>
   `).join('');
   kpisClientes.forEach((k, i) => {
@@ -3171,22 +3753,8 @@ function renderizarClientes() {
     options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } }
   });
 
-  // ===== Polo (doughnut) =====
-  const POLO_COLORS_CLIENTES = {
-    'Polo Ativo (Autor)': COLORS.serie,
-    'Polo Passivo (Réu)': COLORS.neutro,
-    'Misto': COLORS.bronze,
-    'Não identificado': COLORS.neutroEscuro,
-  };
-  const poloLabelsClientes = Object.keys(dados.polo_counts);
-  criarGrafico('clientesPoloChart', {
-    type: 'doughnut',
-    data: {
-      labels: poloLabelsClientes,
-      datasets: [{ data: poloLabelsClientes.map(l => dados.polo_counts[l]), backgroundColor: poloLabelsClientes.map(l => POLO_COLORS_CLIENTES[l] || COLORS.gray), borderWidth: 2, borderColor:COLORS.recorte }]
-    },
-    options: { responsive: true, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } }, cutout: '62%' }
-  });
+  // ===== Polo (barras com %) — polo predominante de cada cliente =====
+  graficoCategorias('clientesPoloChart', dados.polo_counts, CORES_POLO, ORDEM_POLO);
 
   // ===== Tabela de clientes (com detalhe expansível por linha) =====
   const POLO_BADGE_CLIENTES = {
@@ -3209,13 +3777,13 @@ function renderizarClientes() {
       ? c.processos_parados.map(p => `
           <div class="cliente-detalhe-item">
             <strong>${esc(p.processo) || '—'}</strong> — ${esc(p.assunto) || '—'}<br>
-            <span class="cliente-detalhe-meta">${esc(p.situacao) || '—'} · Órgão: ${esc(p.orgao) || '—'} · ${esc(p.area) || '—'} · Último movimento: ${esc(p.data_mov) || '—'}</span>
+            <span class="cliente-detalhe-meta">${esc(p.situacao) || '—'} · Órgão: ${esc(orgaoCurto(p.orgao)) || '—'} · ${esc(p.area) || '—'} · Último movimento: ${esc(dataBR(p.data_mov)) || '—'}</span>
           </div>`).join('')
       : '';
     return `
       <tr class="cliente-row" onclick="toggleClienteDetalhe('${detalheId}')">
         <td><span class="cliente-expand-icon" id="${detalheId}-icon">▸</span></td>
-        <td>${esc(c.nome)}</td>
+        <td${(c.nomes_alternativos || []).length ? ` title="Também cadastrado como: ${esc(c.nomes_alternativos.join(' · '))}"` : ''}>${esc(c.nome)}${(c.nomes_alternativos || []).length ? ` <span class="estimada">(+${c.nomes_alternativos.length} cadastro${c.nomes_alternativos.length > 1 ? 's' : ''})</span>` : ''}</td>
         <td>${POLO_BADGE_CLIENTES[c.polo] || '—'}</td>
         <td>${c.total_processos}</td>
         <td>${c.total_processos_parados || '—'}</td>
@@ -3364,14 +3932,23 @@ async function aplicarTarefasPeriodoClientes() {
 <div class="tab-panel" id="painel-novidades">
 <h1 id="section-novidades" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg> Novidades do ano</h1>
 <div class="subtitle">Processos novos, desfechos favoráveis e processos encerrados de <span id="anoNovidadesTitulo"></span> até hoje</div>
+<div class="manchete" id="mancheteNovidades"></div>
 
 <div class="card full" style="margin-bottom:32px;">
   <h2><span class="dot" style="background:var(--teal)"></span>Novas ações em <span id="anoNovasAcoes"></span> (<span id="countNovasAcoes"></span>)</h2>
   <div class="upload-info">
     Processos ajuizados em <span id="anoNovasAcoes2"></span>, pelo ano do próprio número do processo (CNJ): <b id="resumoNovasAcoes"></b>. Atualiza sozinho com a sincronização diária do ProJuris.
   </div>
-  <div class="subtitle" style="margin:4px 0 8px;">Novas ações por mês de entrada</div>
-  <div class="chart-wrap" id="novasAcoesMesChartWrap" style="height:260px; margin-bottom:18px;"><canvas id="novasAcoesMesChart"></canvas></div>
+  <div class="grid" style="margin-bottom:18px;">
+    <div>
+      <div class="subtitle" style="margin:4px 0 8px;">Por mês em que o processo foi cadastrado no escritório</div>
+      <div class="chart-wrap" id="novasAcoesMesChartWrap" style="height:260px;"><canvas id="novasAcoesMesChart"></canvas></div>
+    </div>
+    <div>
+      <div class="subtitle" style="margin:4px 0 8px;">Por área do direito <span class="estimada" id="notaAreaNovas"></span></div>
+      <div class="chart-wrap" id="novasAcoesAreaChartWrap"><canvas id="novasAcoesAreaChart"></canvas></div>
+    </div>
+  </div>
   <div class="filters">
     <input type="text" id="searchNovasAcoes" placeholder="Buscar por processo, cliente, área...">
   </div>
@@ -3459,7 +4036,7 @@ function renderizarNovidades() {
       <tr>
         <td>${esc(p.numero_cnj || p.identificador) || '—'}</td>
         <td>${esc(p.cliente) || '—'}</td>
-        <td>${esc(p.area) || '—'}</td>
+        <td>${esc(p.area) || '—'}${p.area_estimada ? ' <span class="estimada" title="Área estimada">*</span>' : ''}</td>
         <td>${esc(p.tipo_entrada) || '—'}</td>
         <td>${esc(p.situacao) || '—'}</td>
       </tr>
@@ -3471,6 +4048,17 @@ function renderizarNovidades() {
     if (mes !== null) novasAcoesPorMes[mes]++;
   });
   graficoMesAMes('novasAcoesMesChart', anoSelecionado, novasAcoesPorMes, 'Novas ações');
+  const areaNovas = {};
+  novasAcoesDoAno.forEach(p => { const a = p.area || 'Não informado'; areaNovas[a] = (areaNovas[a] || 0) + 1; });
+  const estimadasNovas = novasAcoesDoAno.filter(p => p.area_estimada).length;
+  document.getElementById('notaAreaNovas').textContent = estimadasNovas ? `(${fmtNum(estimadasNovas)} estimadas pela Justiça/vara)` : '';
+  const rotulosAreaNovas = Object.keys(areaNovas);
+  setBarHeight('novasAcoesAreaChart', rotulosAreaNovas.length);
+  criarGrafico('novasAcoesAreaChart', {
+    type: 'bar',
+    data: { labels: rotulosAreaNovas, datasets: [{ data: rotulosAreaNovas.map(a => areaNovas[a]), backgroundColor: COLORS.serie, borderRadius: 5 }] },
+    options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: COLORS.grade } }, y: { grid: { display: false } } } },
+  });
 
   const novasAcoesPager = makePaginatedTable('novasAcoesTable', novaAcaoRow, 15);
   novasAcoesPager.setData(novasAcoesDoAno);
@@ -3859,7 +4447,16 @@ function apagarToken() {
   sessionStorage.removeItem(CHAVE_TOKEN);
 }
 
+// Acorda o banco (Neon dorme após 5 min parado) enquanto a pessoa digita a senha.
+let despertarEnviado = false;
+function despertarServidor() {
+  if (despertarEnviado) return;
+  despertarEnviado = true;
+  fetch(API_BASE_URL + '/api/despertar').catch(() => {});
+}
+
 function mostrarTelaLogin(mensagemErro) {
+  despertarServidor();
   document.getElementById('appContent').classList.remove('visible');
   document.getElementById('loadingOverlay').classList.remove('show');
   document.getElementById('loginScreen').classList.remove('hidden');
@@ -3908,6 +4505,14 @@ let INDICADORES_POR_ANO = {};
 let PENDENCIAS = {};
 let anoSelecionado = null;
 
+// Ano atual, se existir nos dados; senão o mais recente que não seja futuro; senão o último.
+function anoPadraoDisponivel() {
+  const atual = new Date().getFullYear();
+  if (ANOS_DISPONIVEIS.includes(atual)) return atual;
+  const passados = ANOS_DISPONIVEIS.filter(a => a <= atual);
+  return passados.length ? passados[passados.length - 1] : ANOS_DISPONIVEIS[ANOS_DISPONIVEIS.length - 1];
+}
+
 // Estado do filtro de período customizado do modo Apresentação (ex: 08/08 a
 // 14/09) — null enquanto estiver mostrando o ano inteiro (comportamento
 // normal). periodoDisponivel vem de respTarefas.periodo_disponivel e limita
@@ -3924,65 +4529,55 @@ async function carregarDashboard(abaFinal) {
   document.getElementById('loadingOverlay').classList.add('show');
   carregarStatusSincronizacao();
   try {
-    usuarioAtual = await fetchComAuth('/me');
+    // Todos os blocos de dados são pedidos AO MESMO TEMPO (antes era um depois do outro).
+    // Sentenças, encerrados e remarcações são opcionais: se faltarem, o resto carrega.
+    const opcional = (caminho, vazio) => fetchComAuth(caminho).catch(erro => {
+      if (erro.message === 'SESSAO_EXPIRADA') throw erro;
+      console.warn(caminho + ' ainda não disponível:', erro.message);
+      return Object.assign({ erro: erro.message }, vazio);
+    });
+    const [eu, respTarefas, respParados, respProcessos, respClientes, respSentencas, respEncerrados, respRemarcacoes] = await Promise.all([
+      fetchComAuth('/me'),
+      fetchComAuth('/api/tarefas'),
+      fetchComAuth('/api/processos-parados'),
+      fetchComAuth('/api/processos'),
+      fetchComAuth('/api/clientes'),
+      opcional('/api/sentencas', { ano: null, total: 0, classificacao_counts: {}, lista: [] }),
+      opcional('/api/processos-encerrados', { ano: null, total: 0, por_mes: new Array(12).fill(0), lista: [] }),
+      opcional('/api/tarefas-remarcadas', { eventos: [], total_eventos: 0, tarefas_remarcadas: 0, planilhas_comparadas: 0, acompanhamento_desde: null, ultima_comparacao: null }),
+    ]);
+
+    usuarioAtual = eu;
     document.getElementById('usuarioLogadoLabel').textContent =
       usuarioAtual.nome + (usuarioAtual.cargo ? ' · ' + usuarioAtual.cargo : '');
 
-    const respTarefas = await fetchComAuth('/api/tarefas');
     ANOS_DISPONIVEIS = respTarefas.anos_disponiveis;
     POR_ANO = respTarefas.por_ano;
     TIPOS_TAREFA_POR_ANO = respTarefas.tipos_tarefa_por_ano;
     INDICADORES_POR_ANO = respTarefas.indicadores_por_ano;
     PENDENCIAS = respTarefas.pendencias;
     TASKLIST = respTarefas.detalhamento;
+    FAMILIA_TIPO = respTarefas.familia_tipo || {};
+    GRUPOS_TRABALHO = new Set(Object.values(respTarefas.por_ano || {}).flatMap(a => Object.keys(a.grupo_counts || {})));
     periodoDisponivel = respTarefas.periodo_disponivel || null;
 
-    // Ano mais recente por padrão (ex: se tem 2026 e 2027, abre em 2027).
-    anoSelecionado = ANOS_DISPONIVEIS[ANOS_DISPONIVEIS.length - 1];
+    // Abre no ANO ATUAL. A API do ProJuris também traz tarefas já agendadas para o ano
+    // seguinte — sem isto o painel abriria num ano que mal começou.
+    anoSelecionado = anoPadraoDisponivel();
     aplicarAnoSelecionado(anoSelecionado);
     popularSeletorAno();
     popularSeletoresComparativo();
     popularSeletorPeriodoApresentacao();
 
-    const respParados = await fetchComAuth('/api/processos-parados');
     STALLED = respParados;
-
-    const respProcessos = await fetchComAuth('/api/processos');
+    prepararParados();
     PROCESSOS = respProcessos;
-
-    const respClientes = await fetchComAuth('/api/clientes');
     CLIENTES = respClientes;
+    SENTENCAS = respSentencas;
+    ENCERRADOS = respEncerrados;
+    REMARCACOES = respRemarcacoes;
 
-    // "Sentenças" depende da planilha de Andamentos, que é nova — pode ainda
-    // não ter sido enviada por quem usa o dashboard. Nesse caso a API devolve
-    // 503 (mesmo comportamento das outras planilhas antes do primeiro envio);
-    // em vez de travar o carregamento do resto do dashboard por isso, trata
-    // como "ainda sem dados" e deixa a aba "Novidades" mostrar zerado.
-    try {
-      SENTENCAS = await fetchComAuth('/api/sentencas');
-    } catch (erroSentencas) {
-      if (erroSentencas.message === 'SESSAO_EXPIRADA') throw erroSentencas;
-      console.warn('Sentenças favoráveis ainda não disponíveis:', erroSentencas.message);
-      SENTENCAS = { ano: null, total: 0, classificacao_counts: {}, lista: [] };
-    }
-
-    // Processos encerrados e tarefas remarcadas: mesmo cuidado de "Sentenças" —
-    // se o servidor ainda não tiver esses dados, o resto do painel carrega normalmente.
-    try {
-      ENCERRADOS = await fetchComAuth('/api/processos-encerrados');
-    } catch (erroEncerrados) {
-      if (erroEncerrados.message === 'SESSAO_EXPIRADA') throw erroEncerrados;
-      console.warn('Processos encerrados ainda não disponíveis:', erroEncerrados.message);
-      ENCERRADOS = { ano: null, total: 0, por_mes: new Array(12).fill(0), lista: [], erro: erroEncerrados.message };
-    }
-    try {
-      REMARCACOES = await fetchComAuth('/api/tarefas-remarcadas');
-    } catch (erroRemarcacoes) {
-      if (erroRemarcacoes.message === 'SESSAO_EXPIRADA') throw erroRemarcacoes;
-      console.warn('Tarefas remarcadas ainda não disponíveis:', erroRemarcacoes.message);
-      REMARCACOES = { eventos: [], total_eventos: 0, tarefas_remarcadas: 0, planilhas_comparadas: 0, acompanhamento_desde: null, ultima_comparacao: null, erro: erroRemarcacoes.message };
-    }
-
+    ANIMAR_GRAFICOS_AO_CRIAR = false;
     renderizarProducao();
     renderizarRemarcacoes();
     renderizarTiposTarefa();
@@ -3993,6 +4588,7 @@ async function carregarDashboard(abaFinal) {
     renderizarClientes();
     renderizarNovidades();
     renderizarApresentacao();
+    atualizarManchetes();
 
     if (usuarioAtual.tipo === 'admin') {
       document.getElementById('navUsuarios').style.display = '';
@@ -4003,9 +4599,9 @@ async function carregarDashboard(abaFinal) {
     // desenhados com os painéis visíveis — se escondêssemos as outras abas
     // antes de renderizar, os gráficos dentro delas ficariam com tamanho
     // zero (o Chart.js não consegue medir um elemento com display:none).
-    trocarAba(abaFinal);
-
+    ANIMAR_GRAFICOS_AO_CRIAR = true;
     mostrarDashboard();
+    trocarAba(abaFinal);
   } catch (erro) {
     if (erro.message === 'SESSAO_EXPIRADA') {
       // Mesma lógica do logout: recarrega em vez de só trocar de tela,
@@ -5865,5 +6461,16 @@ document.getElementById('logoutBtn').addEventListener('click', () => {
 })();
 </script>
 
+
+<div class="modal-detalhe" id="modalDetalhe" onclick="if(event.target===this) fecharDetalheGrafico()">
+  <div class="det-caixa" role="dialog" aria-modal="true" aria-labelledby="detTitulo">
+    <div class="det-topo">
+      <div><div class="det-sup" id="detSup"></div><div class="det-titulo" id="detTitulo"></div></div>
+      <button class="det-fechar" onclick="fecharDetalheGrafico()" aria-label="Fechar">×</button>
+    </div>
+    <div id="detResumo"></div>
+    <div id="detLista"></div>
+  </div>
+</div>
 </body>
 </html>

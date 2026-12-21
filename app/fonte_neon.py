@@ -21,6 +21,13 @@ FONTE_PROCESSOS = "neon:processos"
 FONTE_PARADOS = "neon:processos_parados"
 FONTE_ANDAMENTOS = "neon:andamentos"
 FONTE_DECISOES = "neon:decisoes_favoraveis"
+FONTE_TAREFAS_ANO = "neon:tarefas_ano"
+
+DIAS_SEM_MOVIMENTACAO = 90
+SITUACOES_FINALIZADAS = {"arquivado", "encerrado", "substabelecido", "baixado"}
+
+# Nomes curtos para caber nos gráficos e tabelas
+JUSTICA_CURTA = {"Justiça dos Estados e do Distrito Federal e Territórios": "Justiça Estadual"}
 
 INSTANCIAS = {"PRIMEIRA_INSTANCIA": "1º Instância", "SEGUNDA_INSTANCIA": "2º Instância",
               "TERCEIRA_INSTANCIA": "Tribunais Superiores"}
@@ -43,6 +50,16 @@ UF_TRT = {
 }
 SECAO_JF = {"34": "Distrito Federal", "37": "Maranhão", "39": "Pará", "40": "Piauí"}
 CNJ = re.compile(r"^\s*\d{7}-\d{2}\.\d{4}\.(\d)\.(\d{2})\.(\d{4})\s*$")
+
+
+ORGAO_ESTADO_CIDADE = re.compile(r"-\s*([^-/]+?)\s*/\s*([^/]+?)\s*$")
+
+
+def estado_cidade_pelo_orgao(orgao):
+    """O ProJuris termina o nome do órgão com 'Estado/Cidade'
+    (ex: 'TJ-MA - Tribunal De Justiça Do Maranhão - Maranhão/São Luís')."""
+    m = ORGAO_ESTADO_CIDADE.search(str(orgao or ""))
+    return (m.group(1), m.group(2)) if m else (None, None)
 
 
 def estado_pelo_cnj(numero):
@@ -112,7 +129,9 @@ def montar_processos(processos: list[dict], ultimo_andamento: dict) -> tuple[pd.
         cliente, ativas, passivas = _partes_formatadas(p)
         cnj = p.get("numero_cnj")
         ultimo = ultimo_andamento.get(p["codigo_processo"])
-        estado = p.get("estado") or estado_pelo_cnj(cnj)
+        estado_orgao, cidade_orgao = estado_cidade_pelo_orgao(p.get("orgao"))
+        estado = p.get("estado") or estado_orgao or estado_pelo_cnj(cnj)
+        cidade = p.get("cidade") or cidade_orgao
         linhas.append({
             "Identificador": p["identificador"],
             "Status": "Habilitado",
@@ -120,7 +139,7 @@ def montar_processos(processos: list[dict], ultimo_andamento: dict) -> tuple[pd.
             "Situação": p.get("situacao"),
             "Área": p.get("area"),
             "Fase": p.get("fase"),
-            "Justiça": p.get("justica"),
+            "Justiça": JUSTICA_CURTA.get(p.get("justica"), p.get("justica")),
             "Instância": INSTANCIAS.get(p.get("instancia"), p.get("instancia")),
             "Órgao": p.get("orgao"),
             "Número CNJ": cnj,
@@ -135,8 +154,15 @@ def montar_processos(processos: list[dict], ultimo_andamento: dict) -> tuple[pd.
             "Partes ativas": ativas,
             "Partes passivas": passivas,
             "Estado": estado,
-            "Cidade": p.get("cidade"),
+            "Cidade": cidade,
         })
+        # O relatório "Processos parados" do ProJuris usava o filtro "Dias sem movimentação: 90"
+        # (qualquer situação): entra quem não tem andamento há 90 dias ou mais, ou nunca teve.
+        if ultimo is not None and (date.today() - ultimo).days < DIAS_SEM_MOVIMENTACAO:
+            continue
+        # Processo arquivado, encerrado ou substabelecido não está "parado": já terminou para o escritório.
+        if (p.get("situacao") or "").strip().lower() in SITUACOES_FINALIZADAS:
+            continue
         parados.append({
             "Situação processo": p.get("situacao"),
             "Identificador do processo": p["identificador"],
@@ -354,3 +380,12 @@ def substituir_decisoes(con, linhas: list[dict], revisado_por: str | None = None
             [{**l, "revisado_por": revisado_por} for l in linhas])
     con.commit()
     return len(linhas)
+
+
+def registrar_tarefas_do_ano(data_referencia=None) -> str:
+    """Registra (e devolve o nome de) uma fonte só com as tarefas previstas para o ano corrente."""
+    ano = (data_referencia or datetime.now()).year
+    df = dp.FONTE_VIRTUAL[FONTE_TAREFAS]
+    previstas = pd.to_datetime(df["Data prevista"], format="%d/%m/%Y", errors="coerce")
+    dp.registrar_fonte_virtual(FONTE_TAREFAS_ANO, df[previstas.dt.year == ano].reset_index(drop=True))
+    return FONTE_TAREFAS_ANO
