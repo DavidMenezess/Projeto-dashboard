@@ -21,3 +21,6 @@ data/projuris_explorar/
 
 # arquivos temporários de transferência
 data/_transfer/
+
+.vercel
+.env*

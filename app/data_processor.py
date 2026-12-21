@@ -475,7 +475,9 @@ def _producao_do_ano(df: pd.DataFrame) -> dict:
     modulo_counts = df["Módulo"].value_counts().to_dict()
     sitproc_counts = df["Situação do processo"].value_counts().to_dict()
 
-    grupos = df["Grupos de trabalho"].dropna().astype(str).str.split("|").explode().str.strip()
+    # A API manda vários grupos separados por vírgula (a planilha usava "|"): cada grupo conta a tarefa uma vez
+    grupos = df["Grupos de trabalho"].dropna().astype(str).str.split(r"\s*[|,]\s*", regex=True).explode().str.strip()
+    grupos = grupos[grupos != ""]
     grupo_counts = grupos.value_counts().to_dict()
 
     # Conta clientes distintos a partir de QUEM está marcado como cliente nas

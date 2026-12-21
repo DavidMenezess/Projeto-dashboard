@@ -1846,7 +1846,7 @@ function renderizarComparativo() {
   <div class="card">
     <h2><span class="dot" style="background:var(--red)"></span>Grupos de trabalho</h2>
     <div class="nota-grafico" id="notaGrupos"></div>
-    <div class="chart-wrap" id="grupoChartWrap"><canvas id="grupoChart"></canvas></div>
+    <div class="chart-wrap-scroll" id="grupoChartWrap"><div class="chart-wrap-inner" id="grupoChartInner"><div class="chart-janela" id="grupoChartJanela"><canvas id="grupoChart"></canvas></div></div></div>
   </div>
 </div>
 
@@ -2252,11 +2252,13 @@ criarGrafico('cicloRespChart', {
     scales:{ x:{grid:{color:COLORS.grade}, title:{display:true, text:'dias'}}, y:{grid:{display:false}} } }
 });
 
-// ===== Grupos de trabalho =====
-const grLabels = Object.keys(DATA.grupo_counts);
-const comGrupo = grLabels.reduce((t, g) => t + DATA.grupo_counts[g], 0);
-document.getElementById('notaGrupos').textContent = `Só ${fmtNum(comGrupo)} das ${fmtNum(DATA.total)} tarefas (${fmtPct(comGrupo, DATA.total)}) estão ligadas a um grupo de trabalho no ProJuris.`;
-setBarHeight('grupoChart', grLabels.length);
+// ===== Grupos de trabalho (12 visíveis; o resto aparece rolando a lista) =====
+const grLabels = Object.keys(DATA.grupo_counts).sort((x, y) => DATA.grupo_counts[y] - DATA.grupo_counts[x]);
+const comGrupo = tarefasDoAno().filter(t => t.grupo).length || grLabels.reduce((t, g) => t + DATA.grupo_counts[g], 0);
+document.getElementById('notaGrupos').textContent = `Só ${fmtNum(comGrupo)} das ${fmtNum(DATA.total)} tarefas (${fmtPct(comGrupo, DATA.total)}) estão ligadas a um grupo de trabalho no ProJuris. Tarefa de mais de um grupo conta em cada um.`
+  + (grLabels.length > 12 ? ' Role a lista para ver todos.' : '');
+const { itensVisiveis: grVisiveis } = setBarHeightScroll('grupoChart', grLabels.length, 30, 160, 12);
+const grMaior = Math.max(0, ...grLabels.map(g => DATA.grupo_counts[g]));
 criarGrafico('grupoChart', {
   type:'bar',
   data:{
@@ -2268,9 +2270,11 @@ criarGrafico('grupoChart', {
     responsive:true,
     maintainAspectRatio:false,
     plugins:{legend:{display:false}},
-    scales:{x:{grid:{color:COLORS.grade}}, y:{grid:{display:false}}}
+    scales:{x:{grid:{color:COLORS.grade}, beginAtZero:true, suggestedMax: grMaior},
+            y:{grid:{display:false}, min: 0, max: grVisiveis - 1}}
   }
 });
+ligarRolagemVirtual('grupoChart', 30, grVisiveis, grLabels.length);
 
 // ===== Overdue table =====
 function overdueRow(r){
