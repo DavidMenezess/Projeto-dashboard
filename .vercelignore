@@ -10,3 +10,6 @@ __pycache__/
 Dockerfile
 docker-compose.yml
 scripts/
+
+# Protótipos de design (só para testar localmente)
+prototipos/

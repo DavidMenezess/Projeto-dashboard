@@ -50,6 +50,7 @@ function esc(valor) {
 
 // ===== Navegação por abas (troca de painel, não rolagem) =====
 const mapaPaineis = {
+  'section-prazos': 'painel-prazos',
   'section-producao': 'painel-producao',
   'section-tipo': 'painel-tipo',
   'section-indicadores': 'painel-indicadores',
@@ -1601,6 +1602,7 @@ function renderizarComparativo() {
     -webkit-mask-position:center; mask-position:center;
     -webkit-mask-size:contain; mask-size:contain;
   }
+  .nav-link[data-target="section-prazos"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='13' r='8'/%3E%3Cpath d='M12 9v4l2.5 2.5'/%3E%3Cpath d='M9 2h6'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='13' r='8'/%3E%3Cpath d='M12 9v4l2.5 2.5'/%3E%3Cpath d='M9 2h6'/%3E%3C/svg%3E");}
   .nav-link[data-target="section-producao"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E");}
   .nav-link[data-target="section-tipo"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 17 2 2 4-4'/%3E%3Cpath d='m3 7 2 2 4-4'/%3E%3Cpath d='M13 6h8'/%3E%3Cpath d='M13 12h8'/%3E%3Cpath d='M13 18h8'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 17 2 2 4-4'/%3E%3Cpath d='m3 7 2 2 4-4'/%3E%3Cpath d='M13 6h8'/%3E%3Cpath d='M13 12h8'/%3E%3Cpath d='M13 18h8'/%3E%3C/svg%3E");}
   .nav-link[data-target="section-indicadores"]::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3v16a2 2 0 0 0 2 2h16'/%3E%3Cpath d='M18 17V9'/%3E%3Cpath d='M13 17V5'/%3E%3Cpath d='M8 17v-3'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3v16a2 2 0 0 0 2 2h16'/%3E%3Cpath d='M18 17V9'/%3E%3Cpath d='M13 17V5'/%3E%3Cpath d='M8 17v-3'/%3E%3C/svg%3E");}
@@ -1713,6 +1715,61 @@ function renderizarComparativo() {
   .login-box .brand-logo-img{height:auto; width:250px; max-width:100%;}
   .footer-brand img{width:42px; height:auto; opacity:.85;}
   @media(max-width:600px){ .brand-logo-img{height:76px;} }
+  /* ===== Aba Prazos + Tipo de Tarefa (quadro, matrizes, perfil e waffle) ===== */
+  .pz-pessoas{display:flex; flex-wrap:wrap; gap:8px; margin:16px 0;}
+  .pz-pessoas .tab-btn{padding:6px 14px; font-size:12.5px; cursor:pointer;}
+  .pz-pessoas .tab-btn b{margin-left:6px; color:var(--text); font-variant-numeric:tabular-nums;}
+  .pz-pessoas .tab-btn.active b{color:#0a0a09;}
+  .pz-quadro{display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:12px;}
+  .pz-col{background:rgba(255,255,255,.022); border:1px solid var(--border); border-radius:14px; padding:10px; display:flex; flex-direction:column; max-height:620px; min-width:0;}
+  .pz-col header{display:flex; justify-content:space-between; align-items:center; padding:2px 4px 10px; font-weight:700; font-size:13px;}
+  .pz-col header span{font-size:11.5px; color:var(--muted); background:rgba(255,255,255,.06); border-radius:20px; padding:1px 9px; font-variant-numeric:tabular-nums;}
+  .pz-col.vencidos header{color:var(--red);} .pz-col.semana header{color:var(--amber);} .pz-col.mes header{color:var(--accent);} .pz-col.depois header{color:var(--text);}
+  .pz-cartoes{overflow:auto; display:flex; flex-direction:column; gap:8px; padding-right:2px;}
+  .pz-card{background:#141413; border:1px solid var(--border); border-left:3px solid #57534e; border-radius:10px; padding:9px 11px; cursor:pointer; transition:border-color .15s ease;}
+  .pz-card:hover{border-color:var(--border-2);}
+  .pz-card.vencidos{border-left-color:var(--red);} .pz-card.semana{border-left-color:var(--amber);} .pz-card.mes{border-left-color:var(--accent);}
+  .pz-card .s{font-size:10px; color:var(--text-3); text-transform:uppercase; letter-spacing:.7px;}
+  .pz-card .t{font-weight:600; font-size:13px; margin-top:2px; line-height:1.3;}
+  .pz-card .d{color:var(--muted); font-size:11.5px; margin-top:3px;}
+  .pz-card .rod{display:flex; justify-content:space-between; align-items:center; gap:6px; margin-top:8px;}
+  .pz-av{display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; width:22px; height:22px; border-radius:50%; background:rgba(250,204,21,.12); color:var(--accent); font-size:9.5px; font-weight:800; margin-right:6px;}
+  .pz-pm{display:flex; align-items:center; font-size:11.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0;}
+  .pz-selo{font-size:11px; font-weight:700; padding:2px 8px; border-radius:20px; white-space:nowrap;}
+  .pz-selo.v{background:rgba(248,113,113,.14); color:var(--red);} .pz-selo.a{background:rgba(251,146,60,.14); color:var(--amber);}
+  .pz-selo.o{background:rgba(250,204,21,.13); color:var(--accent);} .pz-selo.z{background:rgba(255,255,255,.06); color:var(--muted);}
+  .pz-vazio{color:var(--text-3); text-align:center; padding:18px 6px; font-size:12.5px;}
+  table.pz-matriz{border-collapse:separate; border-spacing:4px; width:100%; font-size:12.5px;}
+  table.pz-matriz th{background:none; border:0; color:var(--muted); font-size:11px; font-weight:600; text-transform:none; letter-spacing:0; padding:4px; white-space:nowrap; text-align:center;}
+  table.pz-matriz th:first-child{text-align:left;}
+  table.pz-matriz td{border:0; padding:0;}
+  table.pz-matriz td.nome{white-space:nowrap; padding-right:12px; color:var(--text); font-size:12.5px;}
+  table.pz-matriz td.c{text-align:center; border-radius:8px; height:32px; font-weight:700; min-width:44px; font-variant-numeric:tabular-nums; transition:outline-color .1s;}
+  table.pz-matriz td.c.clicavel{cursor:pointer;} table.pz-matriz td.c.clicavel:hover{outline:1.5px solid var(--accent);}
+  table.pz-matriz td.tot{color:var(--muted); text-align:right; padding-left:10px; font-variant-numeric:tabular-nums;}
+  table.pz-matriz tr:hover td{background-color:transparent;}
+  table.tt-matriz td.c{height:28px; font-size:12px; min-width:34px;} table.tt-matriz th.tt-th{white-space:normal; line-height:1.25; vertical-align:bottom;} table.tt-matriz td.nome{color:var(--muted); font-size:12px;}
+  .tt-perfil{display:grid; grid-template-columns:110px 1fr 44px; gap:10px; align-items:center; height:28px;}
+  .tt-perfil > span{font-size:12.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+  .tt-perfil > b{font-size:12px; text-align:right; font-variant-numeric:tabular-nums;}
+  .tt-b100{display:flex; gap:2px; height:14px; border-radius:4px; overflow:hidden;} .tt-b100 span{cursor:pointer;} .tt-b100 span:hover{filter:brightness(1.25);}
+  .tt-total > span{color:var(--text) !important; font-weight:600;} .tt-sep{border-top:1px solid var(--border); margin:8px 0 6px;}
+  .tt-perfil > b .tt-pct{font-style:normal; font-weight:500; color:var(--muted); margin-left:4px;}
+  #ttWaffle .tt-perfil{grid-template-columns:110px 1fr 84px;}
+  .tt-quem-t{font-size:11px; color:var(--text-3); text-transform:uppercase; letter-spacing:.8px; margin:4px 0 8px;}
+  .tt-quem{display:grid; grid-template-columns:12px 110px 1fr; gap:8px; align-items:center; padding:5px 0;} .tt-quem > i{width:12px; height:12px; border-radius:3px;} .tt-quem > span{font-size:12.5px; color:var(--muted);}
+  .tt-quem > div{display:flex; flex-wrap:wrap; gap:6px;} .tt-quem .tab-btn{padding:4px 11px; font-size:12px; cursor:pointer;} .tt-quem .tab-btn b{margin-left:6px; color:var(--text);}
+  .tt-waffle-box{display:flex; gap:24px; flex-wrap:wrap; align-items:flex-start;}
+  .tt-waffle{display:grid; grid-template-columns:repeat(10, minmax(6px, 22px)); gap:3px;}
+  .tt-waffle i{display:block; aspect-ratio:1; border-radius:4px; cursor:pointer;} .tt-waffle i:hover{outline:2px solid #fff; outline-offset:-1px;}
+  .tt-leg{flex:1; min-width:200px;} .tt-leg div{display:grid; grid-template-columns:12px 1fr auto 44px; gap:9px; align-items:center; font-size:12.5px; padding:6px 2px; border-bottom:1px solid var(--border); cursor:pointer;}
+  .tt-leg div:hover{background:rgba(255,255,255,.03);} .tt-leg i{width:12px; height:12px; border-radius:3px;} .tt-leg span{color:var(--muted);} .tt-leg em{font-style:normal; color:var(--muted); text-align:right;}
+  .pz-dica{position:fixed; z-index:9999; pointer-events:none; background:#0a0a09; border:1px solid var(--border-2); border-radius:8px; padding:7px 10px; font-size:12px; color:var(--text); max-width:320px; box-shadow:0 8px 24px rgba(0,0,0,.5); display:none;}
+  .pz-dica b{color:var(--accent);}
+  .kpi-grid.sete{grid-template-columns:repeat(7, minmax(0,1fr));}
+  @media (max-width:1300px){ .kpi-grid.sete{grid-template-columns:repeat(auto-fit, minmax(150px,1fr));} }
+  @media (max-width:1150px){ .pz-quadro{grid-template-columns:1fr 1fr;} }
+  @media (max-width:700px){ .pz-quadro{grid-template-columns:1fr;} .tt-perfil{grid-template-columns:84px 1fr 40px;} }
 </style>
 <!-- ===================== FIM DO TEMA NOVO ===================== -->
 </head>
@@ -1753,6 +1810,7 @@ function renderizarComparativo() {
 <nav class="navbar" id="navbar" style="justify-content:space-between;">
   <div style="display:flex; gap:6px; flex-wrap:wrap;">
     <button class="nav-link active" data-target="section-producao">Produção</button>
+    <button class="nav-link" data-target="section-prazos">Prazos</button>
     <button class="nav-link" data-target="section-tipo">Tipo de Tarefa</button>
     <button class="nav-link" data-target="section-indicadores">Indicadores</button>
     <button class="nav-link" data-target="section-parados">Processos Parados</button>
@@ -1769,6 +1827,23 @@ function renderizarComparativo() {
   </div>
 </nav>
 
+
+<div class="tab-panel" id="painel-prazos">
+<h1 id="section-prazos" style="margin-top:0; display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:22px;height:22px;color:var(--accent);"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5"/><path d="M9 2h6"/></svg> Prazos</h1>
+<div class="manchete" id="manchetePrazos"></div>
+<div class="kpi-grid sete" id="kpiGridPrazos"></div>
+<div class="pz-pessoas" id="pzPessoas"></div>
+<div class="card full" style="margin-bottom:16px;">
+  <h2><span class="dot"></span>Quadro de prazos</h2>
+  <div class="nota-grafico">Tarefas em aberto (pendentes, em execução e em revisão), pela data fatal. Escolha uma pessoa acima para ver só as dela. Clique num cartão para ver os detalhes.</div>
+  <div class="pz-quadro" id="pzQuadro"></div>
+</div>
+<div class="card full" style="margin-bottom:16px;">
+  <h2><span class="dot" style="background:var(--amber)"></span>Carga por semana</h2>
+  <div class="nota-grafico">Prazos fatais de cada pessoa por semana. Quanto mais forte a cor, mais carregada a semana. Clique numa célula para ver esses prazos.</div>
+  <div style="overflow-x:auto"><table class="pz-matriz" id="pzMatriz"></table></div>
+</div>
+</div><!-- fim painel-prazos -->
 
 <div class="tab-panel" id="painel-producao">
 <div id="section-producao"></div>
@@ -1968,15 +2043,21 @@ function renderizarComparativo() {
 </div><!-- fim painel-producao -->
 
 <div class="tab-panel" id="painel-tipo">
+<div class="card full" style="margin-bottom:16px;">
+  <h2><span class="dot"></span>Quem faz o quê — <span id="ttAnoQuem"></span></h2>
+  <div class="nota-grafico">Linhas: as 18 famílias de tarefa mais comuns no ano. Colunas: cada pessoa. Quanto mais forte a célula, mais daquele tipo a pessoa fez. Clique numa célula para ver as tarefas.</div>
+  <div style="overflow-x:auto"><table class="pz-matriz tt-matriz" id="ttMatriz"></table></div>
+</div>
 <div class="grid" id="section-tipo">
   <div class="card">
-    <h2><span class="dot" style="background:var(--teal)"></span>Categoria das tarefas, por responsável</h2>
-    <div class="chart-wrap" id="taskTypeChartWrap"><canvas id="taskTypeChart"></canvas></div>
+    <h2><span class="dot" style="background:var(--teal)"></span>Perfil de cada pessoa</h2>
+    <div class="nota-grafico">Do que é feito o trabalho de cada um: <span style="color:var(--accent)">■</span> processual (ligada a processo) · <span style="color:#a8a29e">■</span> administrativa (ligada a atendimento) · <span style="color:#57534e">■</span> outras (sem vínculo). O comprimento da barra é o total de tarefas da pessoa.</div>
+    <div id="ttPerfil"></div>
   </div>
   <div class="card">
-    <h2><span class="dot" style="background:var(--amber)"></span>Tarefas do ano por categoria</h2>
-    <div class="nota-grafico">Processual = ligada a um processo · Atendimento/Administrativa = ligada a um atendimento · Outras = sem vínculo.</div>
-    <div class="chart-wrap" id="taskTypeDoughnutWrap"><canvas id="taskTypeDoughnut"></canvas></div>
+    <h2><span class="dot" style="background:var(--amber)"></span>O escritório inteiro</h2>
+    <div class="nota-grafico" id="ttWaffleNota"></div>
+    <div id="ttWaffle"></div>
   </div>
 </div>
 
@@ -2834,37 +2915,6 @@ graficoCategorias('delegacaoChart', { 'Autoatribuídas': INDICADORES.autoatribui
 </script>
 
 <script>
-function renderizarTiposTarefa() {
-
-// ===== Gráfico empilhado por responsável =====
-const ttRespLabels = Object.keys(TASKTYPE.resp_categoria).sort((a, b) => {
-  const totalA = TASKTYPE.resp_categoria[a].processual + TASKTYPE.resp_categoria[a].atendimento + TASKTYPE.resp_categoria[a].outras;
-  const totalB = TASKTYPE.resp_categoria[b].processual + TASKTYPE.resp_categoria[b].atendimento + TASKTYPE.resp_categoria[b].outras;
-  return totalB - totalA;
-});
-setBarHeight('taskTypeChart', ttRespLabels.length);
-criarGrafico('taskTypeChart', {
-  type:'bar',
-  data:{
-    labels: ttRespLabels,
-    datasets:[
-      {label:'Processual', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].processual), backgroundColor:COLORS.serie, stack:'a', borderRadius:4},
-      {label:'Atendimento/Administrativa', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].atendimento), backgroundColor:COLORS.neutro, stack:'a', borderRadius:4},
-      {label:'Outras (sem vínculo)', data: ttRespLabels.map(r=>TASKTYPE.resp_categoria[r].outras), backgroundColor:COLORS.neutroEscuro, stack:'a', borderRadius:4},
-    ]
-  },
-  options:{
-    indexAxis:'y',
-    responsive:true,
-    maintainAspectRatio:false,
-    plugins:{legend:{position:'bottom'}},
-    scales:{x:{stacked:true, grid:{color:COLORS.grade}}, y:{stacked:true, grid:{display:false}}}
-  }
-});
-
-// ===== Categorias (barras com %) =====
-graficoCategorias('taskTypeDoughnut', TASKTYPE.cat_counts, { 'Processual': COLORS.serie, 'Atendimento/Administrativa': COLORS.neutro, 'Outras (sem vínculo)': COLORS.neutroEscuro });
-}
 </script>
 
 <script>
@@ -4553,6 +4603,7 @@ async function carregarDashboard(abaFinal) {
     renderizarProducao();
     renderizarRemarcacoes();
     renderizarTiposTarefa();
+    renderizarPrazos();
     renderizarIndicadores();
     renderizarDetalhamento();
     renderizarProcessosParados();
@@ -6377,5 +6428,187 @@ document.getElementById('logoutBtn').addEventListener('click', () => {
     <div id="detLista"></div>
   </div>
 </div>
+<script>
+/* ===================================================================
+ * Aba PRAZOS (central do dia a dia) e aba TIPO DE TAREFA (quem faz o quê)
+ * Usa os mesmos dados já carregados: PENDENCIAS, REMARCACOES, TASKLIST,
+ * TASKTYPE e DATA (ano escolhido em "Exibindo").
+ * Clique em qualquer item abre a mesma janela de detalhe dos gráficos.
+ * =================================================================== */
+const PZ_MESES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+function pzData(t) {
+  const s = String(t || '').trim();
+  let m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(s); if (m) return new Date(+m[3], +m[2] - 1, +m[1]);
+  m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s); if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+  return null;
+}
+const pzHoje = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+const pzPessoas = (campo) => String(campo || '').split(/\s*[|,]\s*/).map(x => x.trim()).filter(Boolean);
+const pzNomeCurto = (n) => String(n || '').split(/\s+/).slice(0, 2).join(' ');
+const pzIniciais = (n) => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0]).join('').toUpperCase();
+const pzContar = (lista, fn) => { const c = new Map(); lista.forEach(x => [].concat(fn(x)).forEach(k => { if (k) c.set(k, (c.get(k) || 0) + 1); })); return c; };
+const pzOrdenar = (mapa) => [...mapa.entries()].sort((a, b) => b[1] - a[1]);
+const pzMix = (rgb, a) => `rgba(${rgb},${a})`;
+
+/* ---------- dica flutuante (só para os elementos com data-dica destas abas) ---------- */
+const pzDica = (() => {
+  let el = null;
+  document.addEventListener('mousemove', (e) => {
+    const alvo = e.target.closest && e.target.closest('[data-dica]');
+    if (!alvo) { if (el) el.style.display = 'none'; return; }
+    if (!el) { el = document.createElement('div'); el.className = 'pz-dica'; document.body.appendChild(el); }
+    el.innerHTML = alvo.getAttribute('data-dica'); el.style.display = 'block';
+    el.style.left = Math.min(e.clientX + 14, innerWidth - el.offsetWidth - 8) + 'px';
+    el.style.top = Math.min(e.clientY + 14, innerHeight - el.offsetHeight - 8) + 'px';
+  });
+  document.addEventListener('scroll', () => { if (el) el.style.display = 'none'; }, true);
+  return (html) => `data-dica="${String(html).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`;
+})();
+
+/* ---------- abre a janela de detalhe padrão do painel com uma lista ---------- */
+function abrirListaDetalhe(sobre, titulo, linhas, colunas, chips, nomeItens) {
+  document.getElementById('detSup').textContent = sobre;
+  document.getElementById('detTitulo').textContent = titulo;
+  document.getElementById('detResumo').innerHTML = (chips && chips.length)
+    ? `<div class="det-chips">${chips.map(c => `<div class="det-chip"><span>${c[2] ? `<i style="background:${c[2]}"></i>` : ''}${esc(c[0])}</span><b>${c[1]}</b></div>`).join('')}</div>` : '';
+  document.getElementById('detLista').innerHTML = montarTabelaDetalhe({ colunas: colunas || COL_TAREFAS, linhas, nomeItens: nomeItens || 'tarefa(s)' });
+  const busca = document.getElementById('detBusca');
+  if (busca) busca.addEventListener('input', () => filtrarTabelaDetalhe(busca.value));
+  document.getElementById('modalDetalhe').classList.add('aberto');
+}
+const COL_PRAZOS = [['data_fatal', 'Data fatal'], ['quando', 'Prazo'], ['tipo', 'Tipo'], ['titulo', 'Título'], ['processo', 'Processo'], ['orgao_curto', 'Órgão'], ['responsavel', 'Responsável'], ['situacao_grupo', 'Situação']];
+
+/* =================== PRAZOS =================== */
+let PZ_ABERTAS = [], PZ_PESSOA = null;
+const pzQuando = (t) => t.dias == null ? 'sem data' : t.dias < 0 ? `${-t.dias}d atrasado` : t.dias === 0 ? 'hoje' : t.dias === 1 ? 'amanhã' : `em ${t.dias}d`;
+function montarAbertas() {
+  const p = PENDENCIAS || {}, hoje = pzHoje();
+  const com = (lst, sit) => (lst || []).map(t => Object.assign({ situacao_grupo: sit }, t));
+  PZ_ABERTAS = [].concat(
+    com(p.overdue_list, 'Pendente'), com(p.upcoming_list, 'Pendente'),
+    com((p.em_execucao || {}).overdue_list, 'Em execução'), com((p.em_execucao || {}).upcoming_list, 'Em execução'),
+    com((p.revisao || {}).overdue_list, 'Revisão'), com((p.revisao || {}).upcoming_list, 'Revisão'),
+  ).map(t => { const f = pzData(t.data_fatal); const o = Object.assign({}, t, { fatal: f, dias: f ? Math.round((f - hoje) / 864e5) : null });
+    o.quando = pzQuando(o); o.orgao_curto = orgaoCurto(t.orgao); return o; });
+}
+function renderizarPrazos() {
+  try {
+    montarAbertas();
+    const ab = PZ_ABERTAS, venc = ab.filter(t => t.dias < 0), hoje = ab.filter(t => t.dias === 0), sete = ab.filter(t => t.dias >= 0 && t.dias <= 7);
+    const maisAntigo = venc.slice().sort((a, b) => a.dias - b.dias)[0], topVenc = pzOrdenar(pzContar(venc, t => pzPessoas(t.responsavel)))[0];
+    document.getElementById('manchetePrazos').innerHTML = `<b>${fmtNum(venc.length)}</b> prazos vencidos em aberto · <b>${fmtNum(hoje.length)}</b> vence${hoje.length === 1 ? '' : 'm'} hoje · <b>${fmtNum(sete.length)}</b> nos próximos 7 dias`
+      + `<small>${maisAntigo ? `O mais atrasado: ${esc(familiaTipo(maisAntigo.tipo))} de ${esc(pzNomeCurto(pzPessoas(maisAntigo.responsavel)[0]))}, vencido há ${fmtNum(-maisAntigo.dias)} dias. ` : ''}${topVenc ? `Quem tem mais vencidos: ${esc(topVenc[0])} (${fmtNum(topVenc[1])}).` : ''}</small>`;
+    const remarc30 = ((REMARCACOES || {}).eventos || []).filter(e => { const d = pzData(e.detectado_em); return d && (pzHoje() - d) / 864e5 <= 30; }).length;
+    const kpis = [
+      { label: 'Prazos vencidos', value: venc.length, cls: 'red', sub: 'pendentes, em execução e em revisão' },
+      { label: 'Vencem hoje', value: hoje.length, cls: 'amber' },
+      { label: 'Vencem em 7 dias', value: sete.length, cls: 'amber' },
+      { label: 'Vencem em 8–30 dias', value: ab.filter(t => t.dias > 7 && t.dias <= 30).length, cls: 'accent' },
+      { label: 'Em execução', value: ab.filter(t => t.situacao_grupo === 'Em execução').length, cls: 'neutral' },
+      { label: 'Em revisão', value: ab.filter(t => t.situacao_grupo === 'Revisão').length, cls: 'neutral' },
+      { label: 'Remarcações em 30 dias', value: remarc30, cls: 'neutral', sub: 'datas de prazo que mudaram' },
+    ];
+    document.getElementById('kpiGridPrazos').innerHTML = kpis.map((k, i) => `<div class="kpi ${k.cls}"><div class="label">${k.label}</div><div class="value" id="kpiPz${i}">0</div>${k.sub ? `<div class="kpi-sub">${k.sub}</div>` : ''}</div>`).join('');
+    kpis.forEach((k, i) => animarContador(document.getElementById('kpiPz' + i), k.value));
+    prazosPessoas(); prazosQuadro(); prazosMatriz();
+  } catch (e) { console.error(e); }
+}
+function prazosPessoas() {
+  const por = pzOrdenar(pzContar(PZ_ABERTAS, t => pzPessoas(t.responsavel)));
+  const el = document.getElementById('pzPessoas');
+  el.innerHTML = `<button type="button" class="tab-btn ${!PZ_PESSOA ? 'active' : ''}" data-p="">Todos<b>${fmtNum(PZ_ABERTAS.length)}</b></button>`
+    + por.map(([n, c]) => `<button type="button" class="tab-btn ${PZ_PESSOA === n ? 'active' : ''}" data-p="${esc(n)}">${esc(pzNomeCurto(n))}<b>${fmtNum(c)}</b></button>`).join('');
+  el.querySelectorAll('.tab-btn').forEach(b => b.onclick = () => { PZ_PESSOA = b.dataset.p || null; prazosPessoas(); prazosQuadro(); });
+}
+function prazosQuadro() {
+  const ab = PZ_ABERTAS.filter(t => !PZ_PESSOA || pzPessoas(t.responsavel).includes(PZ_PESSOA));
+  const cols = [['vencidos', 'Vencidos', ab.filter(t => t.dias < 0).sort((a, b) => a.dias - b.dias), 'v'],
+    ['semana', 'Esta semana (até 7 dias)', ab.filter(t => t.dias >= 0 && t.dias <= 7).sort((a, b) => a.dias - b.dias), 'a'],
+    ['mes', 'Próximos 30 dias', ab.filter(t => t.dias > 7 && t.dias <= 30).sort((a, b) => a.dias - b.dias), 'o'],
+    ['depois', 'Mais adiante', ab.filter(t => t.dias > 30 || t.dias == null).sort((a, b) => (a.dias ?? 9e9) - (b.dias ?? 9e9)), 'z']];
+  const titulo = (t) => { const f = familiaTipo(t.tipo), tt = String(t.titulo || '').trim(); return tt && tt.toLowerCase() !== f.toLowerCase() ? `${f} — ${tt}` : f; };
+  const el = document.getElementById('pzQuadro');
+  el.innerHTML = cols.map(([c, rot, itens, s]) => `<div class="pz-col ${c}"><header>${rot}<span>${fmtNum(itens.length)}</span></header><div class="pz-cartoes">${itens.map(t => { const p = pzPessoas(t.responsavel);
+    return `<div class="pz-card ${c}" data-id="${esc(t.id)}"><div class="s">${esc(t.situacao_grupo)}</div><div class="t">${esc(titulo(t))}</div><div class="d">${esc(t.processo || 'sem processo')}${t.orgao ? ' · ' + esc(orgaoCurto(t.orgao)) : ''}</div>
+      <div class="rod"><div class="pz-pm" title="${esc(p.join(', '))}"><span class="pz-av">${esc(pzIniciais(p[0]))}</span>${esc(pzNomeCurto(p[0] || '—'))}${p.length > 1 ? ' +' + (p.length - 1) : ''}</div><span class="pz-selo ${s}">${esc(t.quando)}</span></div></div>`; }).join('') || '<div class="pz-vazio">Nada aqui.</div>'}</div></div>`).join('');
+  el.querySelectorAll('.pz-card').forEach(card => card.onclick = () => {
+    const t = PZ_ABERTAS.find(x => String(x.id) === card.dataset.id); if (!t) return;
+    const doProcesso = t.processo ? PZ_ABERTAS.filter(x => x.processo === t.processo) : [t];
+    abrirListaDetalhe('Quadro de prazos', titulo(t), doProcesso, COL_PRAZOS,
+      [['Data fatal', esc(t.data_fatal || '—')], ['Prazo', esc(t.quando)], ['Situação', esc(t.situacao_grupo)], ['Responsável', esc(t.responsavel || '—')]],
+      doProcesso.length > 1 ? 'prazo(s) em aberto neste processo' : 'prazo(s)');
+  });
+}
+function prazosMatriz() {
+  const hoje = pzHoje(), seg = new Date(hoje); seg.setDate(seg.getDate() - (seg.getDay() + 6) % 7);
+  const N = 8, cols = ['Vencidos'];
+  for (let i = 0; i < N; i++) { const d = new Date(seg); d.setDate(d.getDate() + 7 * i); cols.push(i === 0 ? 'Esta semana' : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })); }
+  const idx = (t) => t.dias == null ? -1 : t.dias < 0 ? 0 : (s => s < N ? s + 1 : -1)(Math.floor((t.fatal - seg) / (7 * 864e5)));
+  const L = {}, itens = {};
+  PZ_ABERTAS.forEach(t => { const i = idx(t); if (i < 0) return; pzPessoas(t.responsavel).forEach(n => { (L[n] = L[n] || new Array(N + 1).fill(0))[i]++; ((itens[n] = itens[n] || {})[i] = itens[n][i] || []).push(t); }); });
+  const nomes = Object.keys(L).sort((a, b) => L[b].reduce((x, y) => x + y) - L[a].reduce((x, y) => x + y));
+  const max = Math.max(1, ...nomes.flatMap(n => L[n].slice(1)));
+  const fundo = (v, venc) => !v ? 'rgba(255,255,255,.035)' : venc ? pzMix('248,113,113', .22 + .6 * Math.min(1, v / 8)) : pzMix('250,204,21', .14 + .76 * (v / max));
+  const tinta = (v, venc) => !v ? '#44403c' : venc ? '#fff' : (v / max > .55 ? '#0a0a09' : '#f5f5f4');
+  const el = document.getElementById('pzMatriz');
+  el.innerHTML = `<tr><th>Pessoa</th>${cols.map(c => `<th>${c}</th>`).join('')}<th style="text-align:right">Total</th></tr>` + nomes.map(n => `<tr><td class="nome">${esc(pzNomeCurto(n))}</td>
+    ${L[n].map((v, i) => `<td class="c ${v ? 'clicavel' : ''}" data-p="${esc(n)}" data-i="${i}" style="background:${fundo(v, i === 0)}; color:${tinta(v, i === 0)}" ${pzDica(`<b>${esc(n)}</b><br>${cols[i]}: ${v} prazo(s)`)}>${v || '·'}</td>`).join('')}
+    <td class="tot">${L[n].reduce((x, y) => x + y)}</td></tr>`).join('');
+  el.querySelectorAll('td.c.clicavel').forEach(td => td.onclick = () => {
+    const n = td.dataset.p, i = +td.dataset.i, lst = ((itens[n] || {})[i] || []).slice().sort((a, b) => a.dias - b.dias);
+    abrirListaDetalhe('Carga por semana', `${n} — ${cols[i]}`, lst, COL_PRAZOS, [['Prazos', fmtNum(lst.length)], ['Vencidos', fmtNum(lst.filter(t => t.dias < 0).length)]], 'prazo(s)');
+  });
+}
+
+/* =================== TIPO DE TAREFA =================== */
+const TT_CAT = [['Processual', 'Processual', '#facc15', 'processual'], ['Atendimento/Administrativa', 'Administrativa', '#a8a29e', 'atendimento'], ['Outras (sem vínculo)', 'Outras', '#57534e', 'outras']];
+function renderizarTiposTarefa() {
+  try {
+    const T = tarefasDoAno(), rs = (DATA && DATA.resp_situacao) || {};
+    document.getElementById('ttAnoQuem').textContent = anoSelecionado;
+    // ----- Quem faz o quê: família × pessoa -----
+    const equipe = Object.keys(rs).filter(n => !ehGrupoTrabalho(n) && (rs[n].total || 0) >= 10).sort((a, b) => rs[b].concluidas - rs[a].concluidas);
+    const fam = pzOrdenar(pzContar(T, t => familiaTipo(t.tipo))).slice(0, 18).map(x => x[0]);
+    const de = (f, n) => T.filter(t => familiaTipo(t.tipo) === f && contemPessoa(t.responsavel, n));
+    const V = fam.map(f => equipe.map(n => de(f, n).length)), max = Math.max(1, ...V.flat());
+    const el = document.getElementById('ttMatriz');
+    el.innerHTML = `<tr><th></th>${equipe.map(n => { const [p1, p2] = pzNomeCurto(n).split(' '); return `<th class="tt-th" title="${esc(n)}">${esc(p1)}${p2 ? '<br>' + esc(p2) : ''}</th>`; }).join('')}<th style="text-align:right">Total</th></tr>` + fam.map((f, i) => `<tr><td class="nome" title="${esc(f)}">${esc(f.length > 28 ? f.slice(0, 27) + '…' : f)}</td>
+      ${V[i].map((v, j) => { const k = Math.sqrt(v / max); return `<td class="c ${v ? 'clicavel' : ''}" data-i="${i}" data-j="${j}" style="background:${v ? pzMix('250,204,21', .1 + .9 * k) : 'rgba(255,255,255,.03)'}; color:${!v ? '#44403c' : k > .62 ? '#0a0a09' : '#f5f5f4'}"
+        ${pzDica(`<b>${esc(equipe[j])}</b><br>${esc(f)}: ${fmtNum(v)} tarefa(s)`)}>${v ? fmtNum(v) : '·'}</td>`; }).join('')}
+      <td class="tot">${fmtNum(T.filter(t => familiaTipo(t.tipo) === f).length)}</td></tr>`).join('');
+    el.querySelectorAll('td.c.clicavel').forEach(td => td.onclick = () => {
+      const f = fam[+td.dataset.i], n = equipe[+td.dataset.j], lst = de(f, n);
+      abrirListaDetalhe('Quem faz o quê', `${n} — ${f}`, lst, COL_TAREFAS, [['Tarefas', fmtNum(lst.length)], ['Concluídas', fmtNum(lst.filter(t => t.situacao === 'Concluída com sucesso').length)]]);
+    });
+    // ----- Perfil de cada pessoa -----
+    const rc = (TASKTYPE && TASKTYPE.resp_categoria) || {};
+    const nomes = Object.keys(rc).filter(n => !ehGrupoTrabalho(n)), tot = (n) => rc[n].processual + rc[n].atendimento + rc[n].outras;
+    nomes.sort((a, b) => tot(b) - tot(a));
+    const maxT = Math.max(1, ...nomes.map(tot));
+    const perfil = document.getElementById('ttPerfil');
+    perfil.innerHTML = nomes.map(n => `<div class="tt-perfil"><span title="${esc(n)}">${esc(pzNomeCurto(n))}</span><div style="width:${Math.max(6, tot(n) / maxT * 100)}%"><div class="tt-b100">${TT_CAT.filter(c => rc[n][c[3]]).map(c =>
+      `<span style="flex:${rc[n][c[3]]}; background:${c[2]}" data-n="${esc(n)}" data-c="${c[0]}" ${pzDica(`<b>${esc(n)}</b><br>${c[1]}: ${fmtNum(rc[n][c[3]])} (${fmtPct(rc[n][c[3]], tot(n))})`)}></span>`).join('')}</div></div><b>${fmtNum(tot(n))}</b></div>`).join('');
+    perfil.querySelectorAll('.tt-b100 span').forEach(s => s.onclick = () => {
+      const lst = T.filter(t => contemPessoa(t.responsavel, s.dataset.n) && t.categoria === s.dataset.c);
+      abrirListaDetalhe('Perfil de cada pessoa', `${s.dataset.n} — ${TT_CAT.find(c => c[0] === s.dataset.c)[1]}`, lst);
+    });
+    // ----- O escritório inteiro (mesmo formato do Perfil de cada pessoa) -----
+    const cc = (TASKTYPE && TASKTYPE.cat_counts) || {}, total = Object.values(cc).reduce((a, b) => a + b, 0) || 1;
+    const partes = TT_CAT.map(c => ({ k: c[0], nome: c[1], cor: c[2], v: cc[c[0]] || 0 }));
+    const maxP = Math.max(1, ...partes.map(p => p.v));
+    document.getElementById('ttWaffleNota').textContent = `As ${fmtNum(total)} tarefas de ${anoSelecionado}. A primeira barra é o escritório todo, dividido nas três categorias; abaixo, cada categoria sozinha, com a quantidade e a fatia do total.`;
+    const seg = (p) => `<span style="flex:${p.v}; background:${p.cor}" data-c="${p.k}" ${pzDica(`<b>${esc(p.nome)}</b><br>${fmtNum(p.v)} tarefa(s) · ${fmtPct(p.v, total)}`)}></span>`;
+    const w = document.getElementById('ttWaffle');
+    w.innerHTML = `<div class="tt-perfil tt-total"><span>Escritório</span><div style="width:100%"><div class="tt-b100" style="height:18px">${partes.filter(p => p.v).map(seg).join('')}</div></div><b>${fmtNum(total)}</b></div>
+      <div class="tt-sep"></div>`
+      + partes.map(p => `<div class="tt-perfil"><span>${esc(p.nome)}</span><div style="width:${Math.max(3, p.v / maxP * 100)}%"><div class="tt-b100">${p.v ? seg(p) : ''}</div></div><b>${fmtNum(p.v)} <em class="tt-pct">${fmtPct(p.v, total)}</em></b></div>`).join('');
+    w.querySelectorAll('[data-c]').forEach(x => x.onclick = () => {
+      const c = TT_CAT.find(k => k[0] === x.dataset.c);
+      abrirListaDetalhe('O escritório inteiro', `${c[1]} — ${anoSelecionado}`, T.filter(t => t.categoria === c[0]));
+    });
+  } catch (e) { console.error(e); }
+}
+
+</script>
 </body>
 </html>
